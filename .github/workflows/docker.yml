@@ -16,9 +16,7 @@ on:
         description: "Skip the s390x build target (useful for fast test runs that do not need the IBM Z runner)"
         type: boolean
         default: false
-  schedule:
-    # Rebuild daily rather than on every push because it is expensive
-    - cron: '12 4 * * *'
+  # Scheduled runs removed in this fork: they were inherited from upstream and ran here on their own.
 
 cache-mode: none
 permissions:
