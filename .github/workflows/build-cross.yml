@@ -11,9 +11,7 @@ on:
       'ggml/src/spacemit/*',
       'ggml/src/arch/loongarch/*'
     ]
-  # run once every week
-  schedule:
-    - cron: '0 0 * * 0'
+  # Scheduled runs removed in this fork: they were inherited from upstream and ran here on their own.
 
 cache-mode: none
 permissions:

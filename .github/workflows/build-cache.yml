@@ -2,8 +2,7 @@ name: Build Actions Cache
 
 on:
   workflow_dispatch: # allows manual triggering
-  schedule:
-    - cron: '0 * * * *'
+  # Scheduled runs removed in this fork: they were inherited from upstream and ran here on their own.
 
 cache-mode: write
 permissions:
