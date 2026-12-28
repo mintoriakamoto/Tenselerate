@@ -4,7 +4,7 @@
 
 **Status**: Tool written (`gguf-py/gguf/scripts/prune_vocab.py`)
 
-**Impact**: 
+**Impact**:
 - Saves ~0.5 GB/token read (per-token matmul shrinks 248K→64K logits)
 - Saves ~0.5 GB VRAM storage
 - No correctness risk if input embedding left intact
@@ -30,7 +30,7 @@ python gguf-py/gguf/scripts/prune_vocab.py \
 
 **Status**: Code changes identified, requires build+test on your box with GPU
 
-**Impact**: 
+**Impact**:
 - Saves 75 MiB per sequence (600 MiB at 8 slots) — fixed predictable win
 - Only pays off at long context (4K+) where bf16 accumulator error is acceptable
 - Requires CUDA kernel changes
@@ -162,18 +162,18 @@ while (true) {
         std::vector<int32_t> observation_tokens = tokenize(agent.obs);
         scheduler.enqueue_agent(agent.id, observation_tokens);
     }
-    
+
     // Batch and infer
     auto batch = scheduler.dequeue_batch();
     if (!batch) break;
-    
+
     // Run llama.cpp inference on batch->composite_tokens
     // Get logits back
     std::vector<std::vector<float>> logits = llama_infer(batch->composite_tokens);
-    
+
     // Complete and demux to agents
     scheduler.complete_batch(*batch, logits);
-    
+
     // Retrieve outputs
     for (auto& agent : agents) {
         float confidence;
