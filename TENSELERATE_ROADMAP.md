@@ -1,18 +1,18 @@
 # Tenselerate Optimization Roadmap
 
 ## Mission
-Maximize Hermes 1.7B inference throughput on RTX 3060 Ti (12GB VRAM) via aggressive optimization across kernel, memory, and architecture layers.
+Measure single-GPU inference on the detected device. Record usable VRAM and the exact model before sizing caches.
 
 ## Optimization Phases
 
-### Phase 1: Foundational Compression ✅ IN PROGRESS
-**Goal:** Reduce model size and memory footprint without kernel changes
-- [x] Vocabulary pruning: 248K → 64K tokens (−0.5 GB/token read)
-- [x] BF16 recurrent state quantization (−75 MiB/seq for GDN states)
-- [x] Swarm scheduler: multi-agent KV pooling (1000+ concurrent agents)
-- [x] C++ implementation + test suite
-**Status:** Code merged to `optimize/vocab-bf16-swarm`
-**Blocked on:** Hardware execution (need RTX 3060 Ti measurements)
+### Phase 1 experiments
+
+- [x] Export an auxiliary vocabulary projection and verify quantized row identity.
+- [ ] Integrate and validate a restricted decoder if a constrained vocabulary is required.
+- [ ] Validate BF16 recurrent storage against the FP32 reference before claiming any reduction.
+- [ ] Integrate the scheduler and measure actual KV reuse, isolation and concurrency.
+
+The [paired benchmark](experiments/volta/README.md) measures dense Ampere dispatch separately. Earlier capacity and throughput figures are targets only.
 
 ### Phase 2: Kernel Fusion (NEXT)
 **Goal:** Reduce kernel launch overhead and improve cache locality
@@ -82,7 +82,7 @@ Maximize Hermes 1.7B inference throughput on RTX 3060 Ti (12GB VRAM) via aggress
 
 ## Known Constraints
 
-- **VRAM:** 12 GB (hard limit on RTX 3060 Ti)
+- Use the measured free VRAM of the selected device.
 - **Model:** Hermes 1.7B (hybrid recurrent transformer with GDN layers)
 - **Tokenizer:** 248K vocabulary (base)
 - **Batch size:** ~32 agents for swarm (limited by prefix cache)

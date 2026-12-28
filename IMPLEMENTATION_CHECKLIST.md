@@ -1,68 +1,13 @@
-# Implementation Checklist: Tenselerate Optimizations
+# Implementation checklist
 
-All code is written and ready to apply. Follow this checklist to integrate and validate.
+## Restricted output experiment
 
----
+The [exporter](gguf-py/gguf/scripts/prune_vocab.py) produces only a projection and ID map for a custom decoder. Keep the original checkpoint for baseline measurements. The standard sampler cannot load the sidecar as a model. Excluding output tokens changes what can be generated, even with the original input embeddings.
 
-## Phase 1: Head Pruning (Low Risk, Immediate Gain)
+See the [comparison guide](experiments/volta/README.md) for the CUDA test matrix and export contract. No speed or quality benefit is established. The BF16 and scheduler sections below are design proposals. Check kernel data access and numerical behavior before changing storage types. Changing assertions alone cannot implement a new data type.
 
-**Files Written**:
-- `gguf-py/gguf/scripts/prune_vocab.py` — Vocabulary pruning tool
-
-**Steps**:
-
-- [ ] **Create a keep-tokens file** for your Hermes model
-  ```bash
-  # Option A: Use a curated list (first 64K tokens)
-  seq 0 65535 > keep_tokens.txt
-
-  # Option B: Measure token frequency from your real traffic
-  # (Implement tokenize-and-count on your Hermes conversation log)
-  ```
-
-- [ ] **Test the pruning tool** (no GPU needed)
-  ```bash
-  python3 gguf-py/gguf/scripts/prune_vocab.py \
-    /path/to/hermes.gguf /path/to/hermes-pruned-head.gguf \
-    --keep-tokens keep_tokens.txt
-
-  # Verify:
-  ls -lh /path/to/hermes*.gguf
-  # Expected: hermes-pruned-head.gguf is ~0.5 GB smaller
-  ```
-
-- [ ] **Validate pruned model** on your GPU
-  ```bash
-  # Quick inference test (no performance measurement yet)
-  ./build/bin/llama-cli -m /path/to/hermes-pruned-head.gguf \
-    -c 4096 -n 10 -p "Hello," 2>&1 | tail -5
-
-  # Should generate text without errors
-  ```
-
-- [ ] **Measure throughput improvement**
-  ```bash
-  ./benches/measure-optimizations.sh hermes.gguf 4096 1
-  # Records baseline
-
-  ./benches/measure-optimizations.sh hermes-pruned-head.gguf 4096 1
-  # Records pruned metrics
-
-  # Compare: expect 5-15% faster decode on batch=1
-  ```
-
-- [ ] **Check output quality**
-  ```bash
-  # Generate same prompt with both models, compare semantics
-  prompt="Explain machine learning in one sentence."
-  ./build/bin/llama-cli -m hermes.gguf -c 4096 -n 20 -p "$prompt"
-  ./build/bin/llama-cli -m hermes-pruned-head.gguf -c 4096 -n 20 -p "$prompt"
-  # Should be nearly identical
-  ```
-
-**Decision Point**: If quality is good and latency improved, commit `hermes-pruned-head.gguf` as the main model.
-
----
+- [ ] Measure an unmodified GGUF at matched context depths.
+- [ ] Verify projected logits against the same original rows before any custom sampler integration.
 
 ## Phase 2: BF16 Recurrent State (Kernel Changes)
 
@@ -133,21 +78,21 @@ All code is written and ready to apply. Follow this checklist to integrate and v
 
 - [ ] **Test at short context** (BF16 should be disabled here)
   ```bash
-  ./build/bin/llama-cli -m hermes-pruned-head.gguf \
+  ./build/bin/llama-cli -m hermes.gguf \
     -c 512 -n 10 -p "Hello,"
   # Should still use F32 (c < 4096)
   ```
 
 - [ ] **Test at long context** (BF16 should activate)
   ```bash
-  ./build/bin/llama-cli -m hermes-pruned-head.gguf \
+  ./build/bin/llama-cli -m hermes.gguf \
     -c 8192 -n 100 -p "Explain AI." 2>&1
   # Should use BF16 for recurrent state
   ```
 
 - [ ] **Measure memory and divergence**
   ```bash
-  ./benches/measure-optimizations.sh hermes-pruned-head.gguf 8192 1
+  bash benches/measure-optimizations.sh hermes.gguf 8192 512
 
   # Expected memory savings: 75 MiB per sequence
   # For 8 concurrent sequences: ~600 MiB freed
@@ -234,15 +179,14 @@ All code is written and ready to apply. Follow this checklist to integrate and v
 
 ## Phase 4: Validation & Final Measurements
 
-- [ ] **Run full measurement suite**
+- [ ] **Measure baseline throughput**
   ```bash
-  ./benches/measure-optimizations.sh hermes-pruned-head.gguf 4096 1
+  bash benches/measure-optimizations.sh hermes.gguf 4096 512
   ```
 
   Record:
   - Decode throughput (tok/s)
-  - Memory breakdown (weights, KV, state)
-  - Agent scaling numbers
+  - Collect memory and concurrency results separately using instrumentation in the candidate build.
 
 - [ ] **Compare against targets** (from OPTIMIZATION_PLAN.md)
 
@@ -261,43 +205,16 @@ All code is written and ready to apply. Follow this checklist to integrate and v
 
 ---
 
-## Phase 5: Commit & PR
+## Review before merge
 
-Once all validations pass:
-
-- [ ] **Commit code changes**
-  ```bash
-  git checkout -b optimize/head-prune-bf16-scheduler
-  git add -A
-  git commit -m "Optimize: vocab prune (head), bf16 recurrent state, swarm scheduler
-
-- Head pruning reduces output head from 248K → 64K vocab (5-15% decode speedup)
-- BF16 recurrent state saves 75 MiB/seq at 4K+ context (600 MiB at 8 slots)
-- Swarm scheduler pools 1000+ agents with shared KV prefix (500+ agents/sec)
-
-Validation:
-- Head prune: quality equivalent, 10% faster on batch=1
-- BF16 state: <0.1 bits/token divergence at 8K context
-- Swarm: 1000 agents fit in 4.4 GB VRAM, 500 agents/sec throughput
-
-Co-Authored-By: Claude Haiku 4.5 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_013VbGZoptpkCX4th7jvCQ92"
-  ```
-
-- [ ] **Push branch**
-  ```bash
-  git push -u origin optimize/head-prune-bf16-scheduler
-  ```
-
-- [ ] **Create PR** with measurements in description
-
----
+- [ ] Attach benchmark output, build revisions, model hashes, quality checks and passing CI. Report measured values only.
+- [ ] Check that the baseline and candidate use identical runtime settings and hardware.
 
 ## Troubleshooting
 
 | Problem | Solution |
 |---------|----------|
-| Pruned model crashes on OOV tokens | Keep-list is too aggressive; add fallback tokens or use frequency-based selection |
+| Projection cannot load as a model | Use the original model. The standalone projection requires a custom decoder. |
 | BF16 state produces NaN | Check kernel is computing in F32 (only storage is bf16); verify CUDA arch supports BF16 |
 | Swarm scheduler hangs | Check batch composition logic; add timeout to prevent stuck agents |
 | Memory not freed after optimization | Verify model is actually using pruned/bf16 tensors; check memory profiling tools (nvidia-smi, memtrace) |
@@ -313,4 +230,3 @@ Once this is solid, consider:
 4. **Speculative decoding**: draft model with tree-search to speed generation
 
 For now: **measure everything, commit only what works.**
-

@@ -1,30 +1,10 @@
-# Tenselerate Optimization: Full Stack
+# Tenselerate optimization experiments
 
-## #1: Output Head Vocabulary Pruning
+## Restricted output experiment
 
-**Status**: Tool written (`gguf-py/gguf/scripts/prune_vocab.py`)
+The [exporter](gguf-py/gguf/scripts/prune_vocab.py) produces only a projection and ID map for a custom decoder. Keep the original checkpoint for baseline measurements. The standard sampler cannot load the sidecar as a model. Excluding output tokens changes what can be generated, even with the original input embeddings.
 
-**Impact**:
-- Saves ~0.5 GB/token read (per-token matmul shrinks 248K→64K logits)
-- Saves ~0.5 GB VRAM storage
-- No correctness risk if input embedding left intact
-
-**Validation on your box**:
-```bash
-# 1. Create a keep-tokens file (token IDs to retain, one per line)
-# For Hermes: token 2 (</s>), 1 (</unk>), frequent special tokens, + top-64K by frequency
-python gguf-py/gguf/scripts/prune_vocab.py \
-  hermes-original.gguf hermes-pruned-head.gguf \
-  --keep-tokens keep-tokens.txt
-
-# 2. Measure:
-#   - Model size (du -h)
-#   - Load time (llama-bench or your inference script)
-#   - Decode latency (tok/s at batch=1, ctx=4K)
-#   - KL divergence vs. original on test prompts (verify no quality loss)
-```
-
----
+See the [comparison guide](experiments/volta/README.md) for the CUDA test matrix and export contract. No speed or quality benefit is established. The BF16 and scheduler sections below are design proposals. Check kernel data access and numerical behavior before changing storage types. Changing assertions alone cannot implement a new data type.
 
 ## #18: GDN Recurrent State to BF16
 
@@ -90,7 +70,7 @@ cd build && make -j$(nproc)
 
 # 1. Load model at 4K context, measure state memory:
 #    Before: should show recurrent state in F32
-./bin/llama-bench -m hermes.gguf -c 4096 -b 1 | grep -i "state\|recurrent"
+bash benches/measure-optimizations.sh hermes.gguf 4096 512
 
 # 2. With changes, should show BF16:
 #    (Requires code changes above + rebuild)
@@ -189,49 +169,11 @@ std::cout << "Throughput: " << stats.throughput_agents_per_sec << " agents/sec\n
 
 ---
 
-## Quick Reference: What to Do Now
+## Baseline
 
-### 1. **Validate Head Pruning** (no GPU needed)
-```bash
-# Create token keep-list (or use existing)
-echo -e "2\n1\n29954\n" > keep_tokens.txt  # </s>, <unk>, etc.
+Run `bash benches/measure-optimizations.sh model.gguf 4096 512` with a full checkpoint. For matched builds, use the [paired workflow](experiments/volta/README.md). The scheduler sources are not linked into the main library. A benchmark must demonstrate prefix reuse and isolation before estimating concurrency.
 
-# Run pruning tool
-python gguf-py/gguf/scripts/prune_vocab.py \
-  hermes.gguf hermes-pruned.gguf \
-  --keep-tokens keep_tokens.txt
-
-# Inspect result
-ls -lh hermes*.gguf
-```
-
-### 2. **Apply BF16 Recurrent State Changes**
-```bash
-# Edit src/llama-model.cpp lines 2501-2502, etc.
-# (See OPTIMIZATION_PLAN.md section #18)
-
-# Rebuild with CUDA
-mkdir -p build && cd build
-cmake .. -DGGML_CUDA=ON
-make -j$(nproc)
-cd ..
-```
-
-### 3. **Measure Impact**
-```bash
-chmod +x benches/measure-optimizations.sh
-./benches/measure-optimizations.sh hermes.gguf 4096 1
-```
-
-### 4. **Swarm Scheduler** (Integration)
-- Scheduler is ready to use (no CUDA changes needed)
-- Link `src/swarm-scheduler.cpp` into your build
-- Call `SwarmScheduler` from your agent loop (see pseudo-code above)
-- Start with 100 agents, measure throughput, scale up
-
----
-
-## Measured Results (Target Numbers)
+## Historical projections, unverified
 
 | Optimization | Before | After | Measurement Method |
 |---|---|---|---|
@@ -272,11 +214,3 @@ Throughput:
 ```
 
 ---
-
-## Notes & Caveats
-
-1. **Head pruning** is production-safe if keep-list is correct. Test on your real token distribution.
-2. **BF16 state** trades ~0.1 bits/token quality for 75 MiB/seq. Only use at 4K+ context.
-3. **Swarm scheduler** is single-GPU. Multi-GPU would need distributed batch compositing.
-4. All changes are **backward compatible** — old models work as-is, optimized models co-exist.
-
