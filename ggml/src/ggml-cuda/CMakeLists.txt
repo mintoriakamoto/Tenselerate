@@ -141,6 +141,19 @@ if (CUDAToolkit_FOUND)
         add_compile_definitions(GGML_CUDA_USE_GRAPHS)
     endif()
 
+    set(GGML_CUDA_AMPERE_MMVQ_LIMIT "" CACHE STRING
+        "Experimental dense K-quant MMVQ cutoff on sm_80 and sm_86 (1-8, empty keeps stock dispatch)")
+    if (NOT "${GGML_CUDA_AMPERE_MMVQ_LIMIT}" STREQUAL "")
+        if (NOT "${GGML_CUDA_AMPERE_MMVQ_LIMIT}" MATCHES "^[1-8]$")
+            message(FATAL_ERROR "GGML_CUDA_AMPERE_MMVQ_LIMIT must be empty or 1 through 8")
+        endif()
+        if (GGML_CUDA_FORCE_CUBLAS OR GGML_CUDA_FORCE_MMQ)
+            message(FATAL_ERROR "Do not combine a dispatch experiment with a forced backend")
+        endif()
+        target_compile_definitions(ggml-cuda PRIVATE
+            GGML_CUDA_AMPERE_MMVQ_LIMIT=${GGML_CUDA_AMPERE_MMVQ_LIMIT})
+    endif()
+
     if (GGML_CUDA_FORCE_MMQ)
         add_compile_definitions(GGML_CUDA_FORCE_MMQ)
     endif()
