@@ -15,7 +15,7 @@ All code is written and ready to apply. Follow this checklist to integrate and v
   ```bash
   # Option A: Use a curated list (first 64K tokens)
   seq 0 65535 > keep_tokens.txt
-  
+
   # Option B: Measure token frequency from your real traffic
   # (Implement tokenize-and-count on your Hermes conversation log)
   ```
@@ -25,7 +25,7 @@ All code is written and ready to apply. Follow this checklist to integrate and v
   python3 gguf-py/gguf/scripts/prune_vocab.py \
     /path/to/hermes.gguf /path/to/hermes-pruned-head.gguf \
     --keep-tokens keep_tokens.txt
-  
+
   # Verify:
   ls -lh /path/to/hermes*.gguf
   # Expected: hermes-pruned-head.gguf is ~0.5 GB smaller
@@ -36,7 +36,7 @@ All code is written and ready to apply. Follow this checklist to integrate and v
   # Quick inference test (no performance measurement yet)
   ./build/bin/llama-cli -m /path/to/hermes-pruned-head.gguf \
     -c 4096 -n 10 -p "Hello," 2>&1 | tail -5
-  
+
   # Should generate text without errors
   ```
 
@@ -44,10 +44,10 @@ All code is written and ready to apply. Follow this checklist to integrate and v
   ```bash
   ./benches/measure-optimizations.sh hermes.gguf 4096 1
   # Records baseline
-  
+
   ./benches/measure-optimizations.sh hermes-pruned-head.gguf 4096 1
   # Records pruned metrics
-  
+
   # Compare: expect 5-15% faster decode on batch=1
   ```
 
@@ -74,13 +74,13 @@ All code is written and ready to apply. Follow this checklist to integrate and v
 **Steps**:
 
 - [ ] **Edit `src/llama-model.cpp`** (lines 2501-2502, 2690-2691, 2752-2753)
-  
+
   Replace all occurrences of:
   ```cpp
   /* recurrent_type_r  */ GGML_TYPE_F32,
   /* recurrent_type_s  */ GGML_TYPE_F32,
   ```
-  
+
   With:
   ```cpp
   /* recurrent_type_r  */ (cparams.n_ctx >= 4096) ? GGML_TYPE_BF16 : GGML_TYPE_F32,
@@ -88,14 +88,14 @@ All code is written and ready to apply. Follow this checklist to integrate and v
   ```
 
 - [ ] **Edit `ggml/src/ggml-cuda/ssm-scan.cu`** (lines 823-825)
-  
+
   Change:
   ```cpp
   GGML_ASSERT(src0->type == GGML_TYPE_F32);
   GGML_ASSERT(src6->type == GGML_TYPE_I32);
   GGML_ASSERT(dst->type == GGML_TYPE_F32);
   ```
-  
+
   To:
   ```cpp
   GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16);
@@ -104,7 +104,7 @@ All code is written and ready to apply. Follow this checklist to integrate and v
   ```
 
 - [ ] **Edit `ggml/src/ggml-cuda/ssm-conv.cu`** (lines 191-194)
-  
+
   Change:
   ```cpp
   GGML_ASSERT(src0->type == GGML_TYPE_F32);
@@ -112,7 +112,7 @@ All code is written and ready to apply. Follow this checklist to integrate and v
   if (bias) {
       GGML_ASSERT(bias->type == GGML_TYPE_F32);
   ```
-  
+
   To:
   ```cpp
   GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16);
@@ -128,7 +128,7 @@ All code is written and ready to apply. Follow this checklist to integrate and v
   make -j$(nproc)
   cd ..
   ```
-  
+
   Verify build succeeds (should be no new errors, only assert changes).
 
 - [ ] **Test at short context** (BF16 should be disabled here)
@@ -148,7 +148,7 @@ All code is written and ready to apply. Follow this checklist to integrate and v
 - [ ] **Measure memory and divergence**
   ```bash
   ./benches/measure-optimizations.sh hermes-pruned-head.gguf 8192 1
-  
+
   # Expected memory savings: 75 MiB per sequence
   # For 8 concurrent sequences: ~600 MiB freed
   ```
@@ -187,10 +187,10 @@ All code is written and ready to apply. Follow this checklist to integrate and v
   // benches/swarm-test.cpp
   #include "swarm-scheduler.hpp"
   #include "llama.h"
-  
+
   int main() {
       using namespace tenselerate;
-      
+
       SwarmScheduler scheduler(100, 8, 4000);
       // ... initialize, run, report stats
       return 0;
@@ -198,9 +198,9 @@ All code is written and ready to apply. Follow this checklist to integrate and v
   ```
 
 - [ ] **Integrate into your agent loop**
-  
+
   Follow pseudo-code in `OPTIMIZATION_PLAN.md` section "Integration with llama.cpp".
-  
+
   Key points:
   - Initialize scheduler once per process
   - Register all agents upfront
@@ -212,10 +212,10 @@ All code is written and ready to apply. Follow this checklist to integrate and v
   ```bash
   # Start with 100 agents, batch=8, 4K prefix, 256 suffix
   # Expected: 100-200 agents/sec on single GPU
-  
+
   # Scale to 500 agents
   # Expected: 400-600 agents/sec (batching efficiency)
-  
+
   # Measure memory and verify shared prefix is actually shared
   ```
 
@@ -238,14 +238,14 @@ All code is written and ready to apply. Follow this checklist to integrate and v
   ```bash
   ./benches/measure-optimizations.sh hermes-pruned-head.gguf 4096 1
   ```
-  
+
   Record:
   - Decode throughput (tok/s)
   - Memory breakdown (weights, KV, state)
   - Agent scaling numbers
 
 - [ ] **Compare against targets** (from OPTIMIZATION_PLAN.md)
-  
+
   | Item | Target | Actual | Status |
   |------|--------|--------|--------|
   | Head prune speedup | 5-15% | ___ | ✓ or ✗ |
@@ -253,7 +253,7 @@ All code is written and ready to apply. Follow this checklist to integrate and v
   | Swarm throughput | 500+/sec | ___ | ✓ or ✗ |
 
 - [ ] **Quality regression test**
-  
+
   Run your own test suite (if you have one):
   - Downstream task accuracy
   - Perplexity on test set
