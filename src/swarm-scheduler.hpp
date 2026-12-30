@@ -1,25 +1,6 @@
-/*
- * Swarm Scheduler: Multi-agent inference with shared KV prefix pooling.
- *
- * Scales 1,000+ agents on one GPU by:
- * 1. Computing mission envelope + system prompt once (shared prefix)
- * 2. Each agent maintains only its observation/decision context (~256 tokens)
- * 3. Batching agents by active/waiting/idle state
- *
- * Memory model:
- * - Shared prefix KV: ~200-400 MB (immutable, all agents read it)
- * - Per-agent state: ~10-50 MB (decision context only)
- * - Batch window: N agents * 256 tokens + shared prefix
- *
- * Token math (Hermes 1.7B):
- * - Shared prefix: ~4000 tokens (mission + system) → ~400 MB KV
- * - Per-agent suffix: ~256 tokens (observation + decision) → ~25 MB KV
- * - Batch 8 agents: 8*256 + 4000 = 6000 tokens total → ~600 MB
- * - GPU mem: weights (3.4 GB) + KV (600 MB) + workspace (500 MB) = ~4.4 GB
- * - Throughput: ~50 agents per forward pass at batch=8, ~100 ms/batch
- *   → 500 agents/second (or 1,500+ standing inference at 5% util each)
- */
-
+// Single-owner batching prototype. The shared prefix is stored as tokens.
+// KV allocation, sequence masks and timeout handling belong to the runtime.
+// Memory figures are estimates, not measured device allocations.
 #pragma once
 
 #include <cstdint>
@@ -61,8 +42,8 @@ struct AgentContext {
     float confidence;                       // Max logit for the sampled token
 
     // Timing
-    std::chrono::system_clock::time_point enqueued_at;
-    std::chrono::system_clock::time_point completed_at;
+    std::chrono::steady_clock::time_point enqueued_at;
+    std::chrono::steady_clock::time_point completed_at;
 
     // Metadata for scheduler decisions
     uint32_t priority;                      // Higher = schedule sooner
@@ -82,7 +63,7 @@ struct SharedPrefixCache {
     void* kv_cache_k;                       // K cache rows (float16/bf16)
     void* kv_cache_v;                       // V cache rows (float16/bf16)
 
-    uint32_t cache_size_bytes;              // ~400 MB for typical mission context
+    uint64_t cache_size_bytes;              // ~400 MB for typical mission context
 };
 
 /**
@@ -90,7 +71,7 @@ struct SharedPrefixCache {
  * Composable: [shared prefix] + [agent₁ suffix] + [agent₂ suffix] + ...
  */
 struct InferenceBatch {
-    uint32_t batch_id;
+    uint64_t batch_id;
     std::vector<uint32_t> agent_ids;        // Agents in this batch
     std::vector<uint32_t> token_offsets;    // Start index for each agent in composite token stream
 
@@ -109,7 +90,8 @@ public:
     SwarmScheduler(
         uint32_t max_agents,
         uint32_t max_batch_size,
-        uint32_t prefix_ctx_size
+        uint32_t prefix_ctx_size,
+        uint32_t suffix_budget = 2048
     );
 
     /**
@@ -160,8 +142,8 @@ public:
      * Memory breakdown: how much VRAM is used.
      */
     struct MemoryStats {
-        uint32_t shared_prefix_bytes;
-        uint32_t per_agent_context_bytes;
+        uint64_t shared_prefix_bytes;
+        uint64_t per_agent_context_bytes;
         uint32_t total_agents;
         uint32_t active_agents;
     };
@@ -183,6 +165,10 @@ private:
     uint32_t max_agents_;
     uint32_t max_batch_size_;
 
+    uint32_t prefix_capacity_, suffix_budget_;
+    uint64_t next_batch_id_ = 1;
+    std::map<uint64_t, std::vector<uint32_t>> pending_;
+    std::chrono::steady_clock::time_point started_{};
     SharedPrefixCache shared_prefix_;
 
     // Agent registry

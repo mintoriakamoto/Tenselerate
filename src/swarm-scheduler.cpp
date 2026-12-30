@@ -10,9 +10,12 @@ namespace tenselerate {
 SwarmScheduler::SwarmScheduler(
     uint32_t max_agents,
     uint32_t max_batch_size,
-    uint32_t prefix_ctx_size
+    uint32_t prefix_ctx_size, uint32_t suffix_budget
 )
-    : max_agents_(max_agents), max_batch_size_(max_batch_size) {
+    : max_agents_(max_agents), max_batch_size_(max_batch_size),
+        prefix_capacity_(prefix_ctx_size), suffix_budget_(suffix_budget) {
+    if (!max_agents || !max_batch_size || !suffix_budget || prefix_ctx_size > UINT32_MAX - suffix_budget)
+        throw std::invalid_argument("Invalid scheduler limits");
     shared_prefix_.n_tokens = 0;
     shared_prefix_.cache_size_bytes = 0;
     shared_prefix_.kv_cache_k = nullptr;
@@ -20,6 +23,7 @@ SwarmScheduler::SwarmScheduler(
 }
 
 void SwarmScheduler::init_shared_prefix(const std::vector<int32_t>& prefix_tokens) {
+    if (prefix_tokens.size()>prefix_capacity_) throw std::length_error("Prefix exceeds capacity");
     if (prefix_tokens.empty()) {
         throw std::invalid_argument("Prefix tokens cannot be empty");
     }
@@ -46,16 +50,12 @@ void SwarmScheduler::register_agent(uint32_t agent_id, uint32_t priority) {
         throw std::runtime_error("Agent pool is full");
     }
 
-    auto [it, inserted] = agents_.emplace(
-        agent_id,
-        AgentContext{
-            .agent_id = agent_id,
-            .state = AgentState::IDLE,
-            .priority = priority,
-            .timeout_ms = 5000,
-        }
-    );
-
+    AgentContext ctx{};
+    ctx.agent_id = agent_id;
+    ctx.state = AgentState::IDLE;
+    ctx.priority = priority;
+    ctx.timeout_ms = 5000;
+    const bool inserted = agents_.emplace(agent_id, ctx).second;
     if (!inserted) {
         throw std::invalid_argument("Agent already registered");
     }
@@ -76,6 +76,10 @@ void SwarmScheduler::enqueue_agent(
     AgentContext& ctx = it->second;
 
     // Remove from idle if present
+    if (ctx.state != AgentState::IDLE) throw std::logic_error("Agent already has work or unread output");
+    if (decision_tokens.empty() || decision_tokens.size()>suffix_budget_)
+        throw std::length_error("Invalid agent suffix size");
+    if (started_ == std::chrono::steady_clock::time_point{}) started_ = std::chrono::steady_clock::now();
     auto idle_it = std::find(idle_agents_.begin(), idle_agents_.end(), agent_id);
     if (idle_it != idle_agents_.end()) {
         idle_agents_.erase(idle_it);
@@ -85,7 +89,7 @@ void SwarmScheduler::enqueue_agent(
     ctx.tokens = decision_tokens;
     ctx.state = AgentState::WAITING;
     ctx.timeout_ms = timeout_ms;
-    ctx.enqueued_at = std::chrono::system_clock::now();
+    ctx.enqueued_at = std::chrono::steady_clock::now();
 
     // Enqueue in waiting
     waiting_agents_.push_back(agent_id);
@@ -98,7 +102,7 @@ std::unique_ptr<InferenceBatch> SwarmScheduler::dequeue_batch() {
     }
 
     auto batch = std::make_unique<InferenceBatch>();
-    batch->batch_id = 0; // TODO: monotonic counter
+    batch->batch_id = next_batch_id_++;
 
     // Select agents up to batch size
     uint32_t tokens_so_far = shared_prefix_.n_tokens; // Always include prefix
@@ -110,7 +114,7 @@ std::unique_ptr<InferenceBatch> SwarmScheduler::dequeue_batch() {
         AgentContext& ctx = agents_[agent_id];
 
         uint32_t agent_tokens = ctx.tokens.size();
-        if (tokens_so_far + agent_tokens <= 2048) { // Assume 2K token limit per batch
+        if (agent_tokens <= suffix_budget_ - (tokens_so_far - shared_prefix_.n_tokens)) {
             batch->agent_ids.push_back(agent_id);
             batch->token_offsets.push_back(tokens_so_far);
             tokens_so_far += agent_tokens;
@@ -150,6 +154,7 @@ std::unique_ptr<InferenceBatch> SwarmScheduler::dequeue_batch() {
     std::cerr << "[SwarmScheduler] Batched " << batch->agent_ids.size()
               << " agents, " << batch->total_tokens << " total tokens\n";
 
+    pending_.emplace(batch->batch_id, batch->agent_ids);
     return batch;
 }
 
@@ -161,7 +166,13 @@ void SwarmScheduler::complete_batch(
         throw std::invalid_argument("Logits count mismatch");
     }
 
-    auto now = std::chrono::system_clock::now();
+    auto entry = pending_.find(batch.batch_id);
+    if (entry == pending_.end() || entry->second != batch.agent_ids)
+        throw std::invalid_argument("Unknown or modified batch");
+    for (const auto& logits : logits_per_agent) {
+        if (logits.empty()) throw std::invalid_argument("Empty logits for agent");
+    }
+    auto now = std::chrono::steady_clock::now();
 
     for (size_t i = 0; i < batch.agent_ids.size(); ++i) {
         uint32_t agent_id = batch.agent_ids[i];
@@ -169,9 +180,7 @@ void SwarmScheduler::complete_batch(
 
         // Find the sampled token (argmax for now; replace with proper sampling)
         const auto& logits = logits_per_agent[i];
-        if (logits.empty()) {
-            throw std::invalid_argument("Empty logits for agent");
-        }
+
 
         int32_t sampled_token = std::max_element(logits.begin(), logits.end()) - logits.begin();
         ctx.output_tokens.push_back(sampled_token);
@@ -194,8 +203,8 @@ void SwarmScheduler::complete_batch(
         }
 
         ctx.state = AgentState::DONE;
-        idle_agents_.push_back(agent_id);
     }
+    pending_.erase(entry);
 }
 
 std::vector<int32_t> SwarmScheduler::get_agent_output(uint32_t agent_id, float& confidence) {
@@ -213,6 +222,7 @@ std::vector<int32_t> SwarmScheduler::get_agent_output(uint32_t agent_id, float& 
     confidence = ctx.confidence;
 
     // Reset agent for reuse
+    idle_agents_.push_back(agent_id);
     ctx.state = AgentState::IDLE;
     ctx.tokens.clear();
     ctx.output_tokens.clear();
@@ -222,7 +232,7 @@ std::vector<int32_t> SwarmScheduler::get_agent_output(uint32_t agent_id, float& 
 
 SwarmScheduler::MemoryStats SwarmScheduler::memory_stats() const {
     uint32_t active_count = 0;
-    uint32_t total_per_agent = 0;
+    uint64_t total_per_agent = 0;
 
     for (const auto& [id, ctx] : agents_) {
         if (ctx.state == AgentState::ACTIVE || ctx.state == AgentState::WAITING) {
@@ -245,7 +255,8 @@ SwarmScheduler::SchedulerStats SwarmScheduler::scheduler_stats() const {
     uint64_t latency_sum = total_latency_ms_.load(std::memory_order_relaxed);
 
     float avg_latency = total > 0 ? (float)latency_sum / total : 0.0f;
-    float throughput = total > 0 ? (total * 1000.0f) / latency_sum : 0.0f; // agents/sec
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now()-started_).count();
+    float throughput = total && seconds>0 ? static_cast<float>(total/seconds) : 0.0f;
 
     return SchedulerStats{
         .total_inferred = total,
@@ -258,7 +269,7 @@ SwarmScheduler::SchedulerStats SwarmScheduler::scheduler_stats() const {
 
 void SwarmScheduler::_sort_waiting_queue() {
     // Sort by priority (higher first), then by enqueue time (FIFO)
-    std::sort(waiting_agents_.begin(), waiting_agents_.end(),
+    std::stable_sort(waiting_agents_.begin(), waiting_agents_.end(),
         [this](uint32_t a, uint32_t b) {
             const auto& ctx_a = agents_[a];
             const auto& ctx_b = agents_[b];
