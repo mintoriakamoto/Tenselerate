@@ -97,6 +97,14 @@ void SwarmScheduler::enqueue_agent(
 }
 
 std::unique_ptr<InferenceBatch> SwarmScheduler::dequeue_batch() {
+    const auto now = std::chrono::steady_clock::now();
+    std::erase_if(waiting_agents_, [&](uint32_t id) {
+        auto& ctx = agents_.at(id);
+        if (!ctx.timeout_ms || now - ctx.enqueued_at < std::chrono::milliseconds(ctx.timeout_ms)) return false;
+        ctx.tokens.clear();
+        ctx.state = AgentState::EXPIRED;
+        return true;
+    });
     if (waiting_agents_.empty()) {
         return nullptr; // No work
     }
@@ -214,6 +222,11 @@ std::vector<int32_t> SwarmScheduler::get_agent_output(uint32_t agent_id, float& 
     }
 
     AgentContext& ctx = it->second;
+    if (ctx.state == AgentState::EXPIRED) {
+        idle_agents_.push_back(agent_id);
+        ctx.state = AgentState::IDLE;
+        throw std::runtime_error("Agent queue timeout");
+    }
     if (ctx.state != AgentState::DONE) {
         throw std::runtime_error("Agent result not ready");
     }

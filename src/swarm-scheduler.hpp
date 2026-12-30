@@ -1,5 +1,5 @@
 // Single-owner batching prototype. The shared prefix is stored as tokens.
-// KV allocation, sequence masks and timeout handling belong to the runtime.
+// KV allocation, sequence masks and active cancellation belong to the runtime.
 // Memory figures are estimates, not measured device allocations.
 #pragma once
 
@@ -22,6 +22,7 @@ enum class AgentState : uint8_t {
     IDLE,          // Not scheduled, no context
     WAITING,       // Decision pending, context buffered
     ACTIVE,        // Currently inferring
+    EXPIRED,       // Queue deadline passed; consume with get_agent_output before reuse
     DONE,          // Inference complete, result ready
 };
 
@@ -47,7 +48,7 @@ struct AgentContext {
 
     // Metadata for scheduler decisions
     uint32_t priority;                      // Higher = schedule sooner
-    uint32_t timeout_ms;                    // Abort if pending > timeout_ms
+    uint32_t timeout_ms;                    // Queue deadline checked at dequeue, zero disables
 };
 
 /**
@@ -79,7 +80,7 @@ struct InferenceBatch {
     std::vector<int32_t> composite_tokens;  // [prefix | agent₁_suffix | agent₂_suffix | ...]
 
     // Where in the composite buffer each agent's output appears
-    std::vector<uint32_t> output_start_idx; // Index into output logits for each agent
+    std::vector<uint32_t> output_start_idx; // Legacy suffix offsets, not logit row indices
 };
 
 /**
