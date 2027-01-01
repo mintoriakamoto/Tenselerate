@@ -35,7 +35,7 @@ HEAD = {"output.weight", "output.bias"}
 
 def field_bytes(reader: GGUFReader, field: ReaderField) -> memoryview:
     size = sum(int(part.nbytes) for part in field.parts)
-    return memoryview(reader.data)[field.offset:field.offset + size]
+    return reader.data.data[field.offset:field.offset + size]
 
 
 class VocabPruner:
@@ -123,8 +123,8 @@ class VocabPruner:
                     if expected.tobytes() != dst.data[start:start + 256].tobytes():
                         raise ValueError(f"Incorrect row selection for {src.name}")
             else:
-                a = memoryview(self.reader.data)[src.data_offset:src.data_offset + src.n_bytes]
-                b = memoryview(check.data)[dst.data_offset:dst.data_offset + dst.n_bytes]
+                a = self.reader.data.data[src.data_offset:src.data_offset + src.n_bytes]
+                b = check.data.data[dst.data_offset:dst.data_offset + dst.n_bytes]
                 if a != b:
                     raise ValueError(f"Payload changed for {src.name}")
 
