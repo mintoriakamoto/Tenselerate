@@ -11,10 +11,11 @@ Use the AVX2 baseline with FMA and F16C for the translation unit. The
 wide functions have their own x86 target attributes. The dispatcher
 checks AVX-512F, DQ and VL before entering them. Compiling the whole
 translation unit with AVX-512F disables this experiment. GCC 14 on
-Linux at `-O3` was used for native replay. Keep that optimization level
-for the experiment. The diagnostic `-O1` UBSan build differed from the
-pinned `-O3` oracle on multiple input slices. Both recorded six-query
-cases matched. Broader build compatibility remains unqualified.
+Linux at `-O3` was used for native replay. The opt-in row-parity build
+uses explicit FP32 multiply-adds for the online normalizer and partition
+merge. The recorded slices matched the pinned reference at `-O3`, in
+the focused `-O1` UBSan build and with implicit contraction disabled.
+Other producers, attention sinks and longer prefills remain unqualified.
 
 For a separate build, add the following definitions to the C++ flags
 alongside the normal AVX2 build options. Use a clean build directory.
@@ -22,6 +23,13 @@ alongside the normal AVX2 build options. Use a clean build directory.
 ```text
 -DTENSELERATE_DENSE_ROW_PARITY -DTENSELERATE_DENSE_GROUPED -DTENSELERATE_DENSE_WIDE -DTENSELERATE_DENSE_SHAPE -DTENSELERATE_DENSE_TWO -DTENSELERATE_DENSE_GQA4=1
 ```
+
+To test the additional single-worker tiles for one and two rows,
+also set `-DTENSELERATE_DENSE_SHORT_TILES=1`. Each tile shares KV
+conversions across four heads for one query position or across four
+heads at two positions, respectively. The existing short-row kernel
+remains available by omitting this additional definition. Both builds
+use the same six-query tile for three rows.
 
 The switch is restricted to dense causal prefixes with exact producer,
 stride, extent, mask, precision and workspace checks. Other shapes use
@@ -40,11 +48,12 @@ Compare output bits to the serial per-row reference. Check the stock build
 separately with all additional definitions absent. For latency, compare
 the previous two implementations in all six execution orders and reverse
 the orders in an independent pass. Keep separate results for 512 and 768
-slots. Use median and nearest-rank p95 for each row count. Keep all
-post-warmup timings, including descheduled calls. The measured stable
-three-row p95 improved across both workers tested separately. The
-768-slot boundary p95 varied by CPU, and some one- and two-row tails
-regressed against the previous GQA build. Keep this switch opt-in. Use
+slots. Check median and nearest-rank p95 and p99 for each row
+count against each control. Keep all post-warmup timings, including
+descheduled calls. Paired in-process replay improved pooled p95 in all
+six shape groups with the additional tiles and explicit rounding. Some
+individual placements and separate-process runs regressed, including
+three-row p95. Keep both options experimental and off by default. Use
 `TENSELERATE_DENSE_TRACE` only for functional validation. The trace prints
 the dispatch and dimensions, which affect timing.
 

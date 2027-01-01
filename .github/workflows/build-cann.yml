@@ -38,6 +38,20 @@ env:
   LLAMA_ARG_LOG_TIMESTAMPS: 1
 
 jobs:
+  cann-interface:
+    name: CANN header and backend registration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check the public C API and C++ registration without the Ascend SDK
+        shell: bash
+        run: |
+          printf '#include "ggml-cann.h"\n' | cc -x c -std=c11 -Iggml/include -fsyntax-only -
+          c++ -std=c++17 -Iggml/include -DGGML_USE_CANN -fsyntax-only ggml/src/ggml-backend-reg.cpp
+
 # TODO: this build is disabled to save Github Actions resources (https://github.com/ggml-org/llama.cpp/pull/23705)
 #       in order to enable it again, we have to provision dedicated runners  to run it
 #  openEuler-latest-cann:

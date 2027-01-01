@@ -1,175 +1,200 @@
 #!/usr/bin/env python3
+"""Export a compact GGUF output head for a remap-aware decoder.
+
+The tokenizer and input embeddings retain the original token IDs. A decoder
+must gather the reduced logits and map each sampled index back through
+pruning_remap.token_id_map. Stock loaders expecting n_vocab output rows
+cannot consume a reduced head. Keep the original GGUF for normal inference.
+
+Usage: python prune_vocab.py input.gguf output.gguf --keep-tokens tokens.txt
+The keep list contains one original token ID per line.
 """
-Vocabulary pruning for output head optimization.
-
-Keeps the input embedding intact (safety: handles arbitrary input tokens).
-Prunes the output head to a curated keep-set, trading decoder latency for 0.5 GB/token read.
-
-Usage:
-  python prune_vocab.py input.gguf output.gguf --keep-tokens tokens.txt [--keep-count 64000]
-
-The keep-tokens file is line-delimited token IDs to retain.
-Alternatively, --keep-count selects the top N by frequency (needs a calibration corpus).
-"""
-
 from __future__ import annotations
 
 import argparse
-import os
-import sys
 import json
 import logging
+import os
 from pathlib import Path
-from typing import Optional, Set, Dict, List
+import sys
+from tempfile import TemporaryDirectory
+
 import numpy as np
 
-# Necessary to load the local gguf package
-if "NO_LOCAL_GGUF" not in os.environ and (Path(__file__).parent.parent.parent.parent / 'gguf-py').exists():
-    sys.path.insert(0, str(Path(__file__).parent.parent.parent))
+if "NO_LOCAL_GGUF" not in os.environ:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from gguf.gguf_reader import GGUFReader  # noqa: E402
-from gguf.gguf_writer import GGUFWriter  # noqa: E402
 from gguf.constants import GGUFValueType  # noqa: E402
+from gguf.gguf_reader import GGUFReader, ReaderField  # noqa: E402
+from gguf.gguf_writer import GGUFWriter  # noqa: E402
 
-logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("prune-vocab")
+HEADER = {"GGUF.version", "GGUF.tensor_count", "GGUF.kv_count"}
+HEAD = {"output.weight", "output.bias"}
+
+
+def field_bytes(reader: GGUFReader, field: ReaderField) -> memoryview:
+    size = sum(int(part.nbytes) for part in field.parts)
+    return memoryview(reader.data)[field.offset:field.offset + size]
 
 
 class VocabPruner:
     def __init__(self, input_path: str):
         self.input_path = input_path
         self.reader = GGUFReader(input_path)
-        self.hparams = self.reader.get_hparams()
-        self.has_tied_embeddings = self._check_tied()
-        self.n_vocab = self.hparams.get("vocab_size", 0)
+        fields = self.reader.fields
+        if "pruning_remap" in fields or any(key.startswith("split.") for key in fields):
+            raise ValueError("Expected one complete, previously unpruned GGUF")
+        arch = fields.get("general.architecture")
+        if arch is None or arch.types != [GGUFValueType.STRING] or not arch.contents():
+            raise ValueError("Missing GGUF architecture")
+        self.arch = str(arch.contents())
+        tokens = fields.get("tokenizer.ggml.tokens")
+        if tokens is None or tokens.types != [GGUFValueType.ARRAY, GGUFValueType.STRING]:
+            raise ValueError("Missing tokenizer vocabulary")
+        self.n_vocab = len(tokens.data)
+        vocab_size = fields.get(f"{self.arch}.vocab_size")
+        if not self.n_vocab or (vocab_size is not None and vocab_size.contents() != self.n_vocab):
+            raise ValueError("Inconsistent vocabulary size")
 
-    def _check_tied(self) -> bool:
-        """Check if output.weight is present (untied) or missing (tied to token_embd)."""
-        try:
-            # If we can find output.weight tensor, embeddings are untied
-            for key in self.reader.field_names("output"):
-                if "output.weight" in key:
-                    return False
-            return True  # Tied: output.weight missing, will use token_embd
-        except:
-            return True
-
-    def load_keep_tokens(self, keep_file: str) -> Set[int]:
-        """Load token IDs to keep from a line-delimited file."""
-        keep_tokens = set()
-        with open(keep_file) as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    try:
-                        keep_tokens.add(int(line))
-                    except ValueError:
-                        logger.warning(f"Skipping invalid token ID: {line}")
-        return keep_tokens
-
-    def build_remap(self, keep_tokens: Set[int]) -> Dict[int, int]:
-        """
-        Build token ID remap: pruned_logit_idx -> real_token_id.
-
-        Returns a mapping so that:
-          - Pruned models emit indices 0..len(keep_tokens)-1
-          - Each is remapped to the original token ID at the sampler boundary
-          - Tokens outside keep_tokens are never produced
-        """
-        keep_sorted = sorted(keep_tokens)
-        remap = {i: tid for i, tid in enumerate(keep_sorted)}
-
-        # Validation: check no gaps in the original token space
-        if len(keep_sorted) < self.n_vocab:
-            logger.info(f"Pruning {self.n_vocab} -> {len(keep_sorted)} vocab")
-
-        return remap, set(keep_sorted)
-
-    def prune_head_tensor(self, head_tensor: np.ndarray, keep_tokens: Set[int]) -> np.ndarray:
-        """
-        Prune output head weight matrix.
-
-        Input shape: [n_embd, n_vocab]
-        Output shape: [n_embd, len(keep_tokens)]
-
-        Selects rows corresponding to keep_tokens, preserving order.
-        """
-        keep_sorted = sorted(keep_tokens)
-        return head_tensor[:, keep_sorted].astype(np.float32)
-
-    def write_pruned(self, output_path: str, keep_tokens: Set[int], remap: Dict[int, int]):
-        """Write pruned GGUF with remapped output head."""
-        keep_sorted = sorted(keep_tokens)
-
+        tensors = {t.name: t for t in self.reader.tensors}
+        emb = tensors.get("token_embd.weight")
+        if emb is None or len(emb.shape) != 2 or int(emb.shape[1]) != self.n_vocab:
+            raise ValueError("Expected one input embedding row per original token")
+        self.has_tied_embeddings = "output.weight" not in tensors
         if self.has_tied_embeddings:
-            raise ValueError(
-                "Model has tied embeddings (no output.weight). "
-                "Head == input embedding; pruning would corrupt input handling. "
-                "Run untie_embeddings() first to materialize a separate output.weight."
-            )
+            raise ValueError("No separate output.weight; tied embeddings cannot be pruned in place")
+        head = tensors["output.weight"]
+        if not np.array_equal(head.shape, emb.shape) or head.data.shape[0] != self.n_vocab:
+            raise ValueError("Output head and embedding dimensions disagree")
+        bias = tensors.get("output.bias")
+        if bias is not None and (tuple(bias.shape) != (self.n_vocab,) or bias.data.shape != (self.n_vocab,)):
+            raise ValueError("Expected one output bias value per original token")
+        if any(name.startswith("output.") and name not in HEAD for name in tensors):
+            raise ValueError("Cannot safely remap auxiliary output tensors")
 
-        # Create writer, copy metadata
-        writer = GGUFWriter(output_path, use_temp_file=True)
+    def load_keep_tokens(self, keep_file: str) -> set[int]:
+        keep: set[int] = set()
+        with open(keep_file, encoding="utf-8") as f:
+            for number, raw in enumerate(f, 1):
+                token = raw.strip()
+                if not token:
+                    continue
+                if not token.isascii() or not token.isdecimal():
+                    raise ValueError(f"Invalid token ID on line {number}")
+                keep.add(int(token))
+        return keep
 
-        # Copy all metadata from input
-        for key in self.reader.fields:
-            value = self.reader.get_field(key)
-            writer.add_meta_value(key, value)
+    def build_remap(self, keep_tokens: set[int]) -> tuple[dict[int, int], set[int]]:
+        """Map each compact output row to its original tokenizer ID."""
+        if not keep_tokens or any(type(t) is not int or t < 0 or t >= self.n_vocab for t in keep_tokens):
+            raise ValueError(f"Expected at least one token ID from 0 to {self.n_vocab - 1}")
+        return dict(enumerate(sorted(keep_tokens))), set(keep_tokens)
 
-        # Update vocab size metadata
-        writer.hparams["vocab_size"] = len(keep_tokens)
+    def prune_head_tensor(self, head_tensor: np.ndarray, keep_tokens: set[int]) -> np.ndarray:
+        # ReaderTensor.data uses NumPy row order, the reverse of the GGML
+        # dimension list. A packed weight row contains bytes, not FP32 values.
+        if head_tensor.shape[0] != self.n_vocab:
+            raise ValueError("Unexpected output row count")
+        return head_tensor[sorted(keep_tokens)]
 
-        # Copy tensors, pruning output.weight
-        for name in self.reader.tensor_names:
-            tensor_data = self.reader.get_tensor(name)
+    def _verify(self, path: Path, ids: list[int], manifest: str) -> None:
+        check = GGUFReader(path)
+        if check.endianess != self.reader.endianess or check.alignment != self.reader.alignment:
+            raise ValueError("GGUF storage format changed")
+        if set(check.fields) != set(self.reader.fields) | {"pruning_remap"}:
+            raise ValueError("Metadata key mismatch")
+        for name, field in self.reader.fields.items():
+            if name not in HEADER and field_bytes(self.reader, field) != field_bytes(check, check.fields[name]):
+                raise ValueError(f"Metadata changed for {name}")
+        if check.fields["pruning_remap"].contents() != manifest:
+            raise ValueError("Incorrect token map")
+        if len(check.tensors) != len(self.reader.tensors):
+            raise ValueError("Tensor count changed")
+        for src, dst in zip(self.reader.tensors, check.tensors):
+            shape = list(map(int, src.shape))
+            if src.name in HEAD:
+                shape[-1] = len(ids)
+            if src.name != dst.name or src.tensor_type != dst.tensor_type or shape != list(dst.shape):
+                raise ValueError(f"Unexpected layout for {src.name}")
+            if src.name in HEAD:
+                for start in range(0, len(ids), 256):
+                    expected = src.data[ids[start:start + 256]]
+                    if expected.tobytes() != dst.data[start:start + 256].tobytes():
+                        raise ValueError(f"Incorrect row selection for {src.name}")
+            else:
+                a = memoryview(self.reader.data)[src.data_offset:src.data_offset + src.n_bytes]
+                b = memoryview(check.data)[dst.data_offset:dst.data_offset + dst.n_bytes]
+                if a != b:
+                    raise ValueError(f"Payload changed for {src.name}")
 
-            if name == "output.weight":
-                # Prune output head
-                tensor_data = self.prune_head_tensor(tensor_data, keep_tokens)
-
-            # Copy tensor as-is (or pruned)
-            writer.add_tensor(name, tensor_data)
-
-        # Write remap metadata for sampler
-        remap_meta = {
-            "pruned_vocab_size": len(keep_tokens),
+    def write_pruned(self, output_path: str, keep_tokens: set[int], remap: dict[int, int]) -> None:
+        expected, _ = self.build_remap(keep_tokens)
+        if remap != expected:
+            raise ValueError("Token map does not match selected rows")
+        ids = list(expected.values())
+        manifest = json.dumps({
+            "pruned_vocab_size": len(ids),
             "original_vocab_size": self.n_vocab,
-            "token_id_map": {str(i): keep_sorted[i] for i in range(len(keep_sorted))}
-        }
-        writer.add_meta_value("pruning_remap", json.dumps(remap_meta))
+            "token_id_map": expected,
+        }, separators=(",", ":"))
+        target = Path(output_path)
+        if target.exists() or target.is_symlink():
+            raise FileExistsError(f"Refusing to replace {target}")
+        if len(ids) != self.n_vocab:
+            logger.warning("Reduced output requires a decoder that understands pruning_remap")
+        with TemporaryDirectory(dir=target.parent) as tmp:
+            staged = Path(tmp) / "head.gguf"
+            writer = GGUFWriter(staged, self.arch, endianess=self.reader.endianess)
+            try:
+                for name, field in self.reader.fields.items():
+                    if name in HEADER or name == "general.architecture":
+                        continue
+                    if name == "general.alignment":
+                        writer.add_custom_alignment(int(self.reader.alignment))
+                        continue
+                    if len(field.types) not in (1, 2):
+                        raise ValueError(f"Unsupported metadata type for {name}")
+                    sub_type = field.types[1] if len(field.types) == 2 else None
+                    writer.add_key_value(name, field.contents(), field.types[0], sub_type)
+                writer.add_string("pruning_remap", manifest)
+                for tensor in self.reader.tensors:
+                    data = tensor.data
+                    if tensor.name in HEAD:
+                        data = self.prune_head_tensor(data, keep_tokens)
+                    writer.add_tensor(tensor.name, data, raw_dtype=tensor.tensor_type,
+                                      tensor_endianess=self.reader.endianess)
+                writer.write_header_to_file()
+                writer.write_kv_data_to_file()
+                writer.write_tensors_to_file()
+            finally:
+                writer.close()
+            self._verify(staged, ids, manifest)
+            # Publish only the verified file. link() also rejects a target
+            # created between the initial check and this final step.
+            os.link(staged, target)
+        logger.info("Wrote %d of %d output rows to %s", len(ids), self.n_vocab, target)
 
-        writer.write_header_and_data(close=True)
-        logger.info(f"Wrote pruned model to {output_path}")
 
-
-def main():
-    parser = argparse.ArgumentParser(
-        description="Prune GGUF vocabulary (output head only). Keeps input embedding intact."
-    )
+def main() -> None:
+    logging.basicConfig(level=logging.INFO)
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", help="Input GGUF model")
-    parser.add_argument("output", help="Output pruned GGUF")
-    parser.add_argument("--keep-tokens", required=True, help="File with token IDs to keep (one per line)")
-    parser.add_argument("--keep-count", type=int, help="Alternatively: keep top N tokens by frequency")
-    parser.add_argument("--calibration-corpus", help="Corpus to measure token frequency (with --keep-count)")
-
+    parser.add_argument("output", help="New GGUF destination")
+    parser.add_argument("--keep-tokens", help="One original token ID per line")
+    parser.add_argument("--keep-count", type=int, help="Reserved for corpus-based calibration")
+    parser.add_argument("--calibration-corpus", help="Reserved for corpus-based calibration")
     args = parser.parse_args()
-
-    pruner = VocabPruner(args.input)
-
-    logger.info(f"Model vocab size: {pruner.n_vocab}")
-    logger.info(f"Tied embeddings: {pruner.has_tied_embeddings}")
-
-    if args.keep_tokens:
-        keep_tokens = pruner.load_keep_tokens(args.keep_tokens)
-    elif args.keep_count and args.calibration_corpus:
-        # Future: frequency-based selection from corpus
-        raise NotImplementedError("--keep-count with corpus not yet implemented")
-    else:
-        parser.print_help()
-        sys.exit(1)
-
-    remap, validated = pruner.build_remap(keep_tokens)
-    pruner.write_pruned(args.output, keep_tokens, remap)
+    if args.keep_count is not None or args.calibration_corpus is not None:
+        parser.error("Corpus-based calibration is not implemented. Supply an explicit --keep-tokens file.")
+    if not args.keep_tokens:
+        parser.error("--keep-tokens is required")
+    try:
+        pruner = VocabPruner(args.input)
+        remap, keep = pruner.build_remap(pruner.load_keep_tokens(args.keep_tokens))
+        pruner.write_pruned(args.output, keep, remap)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":

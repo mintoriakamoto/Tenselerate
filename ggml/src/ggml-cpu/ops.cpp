@@ -9058,7 +9058,12 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
                 }
             }
 
+#if defined(TENSELERATE_DENSE_ROW_PARITY) && defined(__AVX2__) && defined(__F16C__) && defined(__FMA__) && !defined(__AVX512F__)
+            // Keep the optimized FP32 rounding order in diagnostic builds.
+            S = fmaf(S, ms, vs);
+#else
             S = S*ms + vs; // scale and increment sum with partial sum
+#endif
         }
 
         if (!ts_wide_values && v->type == GGML_TYPE_F16) {
@@ -9451,10 +9456,18 @@ static void ggml_flash_attn_ext_reduce_partials(
             const float scale_old = expf(M_final - M_new);
             const float scale_new = expf(M_chunk - M_new);
 
+#if defined(TENSELERATE_DENSE_ROW_PARITY) && defined(__AVX2__) && defined(__F16C__) && defined(__FMA__) && !defined(__AVX512F__)
+            // Match the four-part wide path. Round the new contribution first.
+            for (int64_t d = 0; d < DV; ++d) {
+                VKQ_final[d] = fmaf(VKQ_final[d], scale_old, VKQ_chunk[d] * scale_new);
+            }
+            S_final = fmaf(S_final, scale_old, S_chunk * scale_new);
+#else
             for (int64_t d = 0; d < DV; ++d) {
                 VKQ_final[d] = VKQ_final[d] * scale_old + VKQ_chunk[d] * scale_new;
             }
             S_final = S_final * scale_old + S_chunk * scale_new;
+#endif
             M_final = M_new;
         }
 
@@ -9779,14 +9792,22 @@ static void ts_owned_wide(const ggml_compute_params * p, ggml_tensor * dst,
     }
 }
 
+template<int rows, int heads>
 __attribute__((target("avx512f,avx512dq,avx512vl")))
-static void ts_owned_six(const ggml_compute_params * p, ggml_tensor * dst,
-                             const int64_t * active, const int64_t * ext) {
-    constexpr int R = 6;
+static void ts_owned_tile(const ggml_compute_params * p, ggml_tensor * dst,
+                          const int64_t * lengths, const int64_t * widths) {
+    static_assert((rows == 3 && heads == 2) || ((rows == 1 || rows == 2) && heads == 4),
+                  "tiles must stay within one four-head KV group");
+    constexpr int R = rows*heads;
+    int64_t active[R], ext[R];
+    for (int r = 0; r < R; ++r) {
+        active[r] = lengths[r%rows];
+        ext[r] = widths[r%rows];
+    }
     const auto * q = dst->src[0], * k = dst->src[1], * v = dst->src[2];
     const int D = 256;
     float * partial = (float *) p->wdata + p->ith*R*D;
-    constexpr int step = 2;
+    constexpr int step = heads;
     for (int h = step*p->ith; h < 8; h += step*p->nth) {
         const float * query[R];
         float * result[R];
@@ -9794,8 +9815,8 @@ static void ts_owned_six(const ggml_compute_params * p, ggml_tensor * dst,
         int edge[R];
         memset(partial, 0, R*D*sizeof(float));
         for (int r = 0; r < R; ++r) {
-            const int head = h + r/3;
-            const int pos  = r%3;
+            const int head = h + r/rows;
+            const int pos  = r%rows;
             query[r] = (const float *) ((const char *) q->data + head*q->nb[2] + pos*q->nb[1]);
             result[r] = (float *) ((char *) dst->data + head*dst->nb[1] + pos*dst->nb[2]);
             memset(result[r], 0, D*sizeof(float));
@@ -9823,14 +9844,14 @@ static void ts_owned_six(const ggml_compute_params * p, ggml_tensor * dst,
                     for (int lane = 0; lane < 2; ++lane) {
                         const int col = j + 16*lane;
                         const __m512 x = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(key + 2*col)));
-                        #pragma GCC unroll 6
+                        #pragma GCC unroll 8
                         for (int r = 0; r < R; ++r) {
                             acc[r][lane] = _mm512_fmadd_ps(x, _mm512_loadu_ps(query[r]+col), acc[r][lane]);
                         }
                     }
                 }
                 float score[R];
-                #pragma GCC unroll 6
+                #pragma GCC unroll 8
                 for (int r = 0; r < R; ++r) {
                     const __m512 * a = acc[r];
                     const __m256 left  = _mm256_add_ps(_mm512_castps512_ps256(a[0]),_mm512_extractf32x8_ps(a[0],1));
@@ -9858,10 +9879,10 @@ static void ts_owned_six(const ggml_compute_params * p, ggml_tensor * dst,
             }
             const char * values = (const char *) v->data + start*v->nb[1] + (h/4)*v->nb[2];
             if (start < active[0]) {
-                // Hold six output rows of 32 channels in registers across this KV tile.
+                // Hold R output rows of 32 channels in registers across this KV tile.
                 for (int j = 0; j < D; j += 32) {
                     __m512 lo[R], hi[R];
-                    #pragma GCC unroll 6
+                    #pragma GCC unroll 8
                     for (int r = 0; r < R; ++r) {
                         lo[r] = _mm512_loadu_ps(partial + r*D + j);
                         hi[r] = _mm512_loadu_ps(partial + r*D + j + 16);
@@ -9871,21 +9892,21 @@ static void ts_owned_six(const ggml_compute_params * p, ggml_tensor * dst,
                         const __m512 x = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)val));
                         const __m512 y = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(val+32)));
                         if (rescale) {
-                            #pragma GCC unroll 6
+                            #pragma GCC unroll 8
                             for (int r = 0; r < R; ++r) {
                                 const __m512 f = _mm512_set1_ps(factors[u][r]);
                                 lo[r] = _mm512_mul_ps(lo[r], f);
                                 hi[r] = _mm512_mul_ps(hi[r], f);
                             }
                         }
-                        #pragma GCC unroll 6
+                        #pragma GCC unroll 8
                         for (int r = 0; r < R; ++r) {
                             const __m512 w = _mm512_set1_ps(weights[u][r]);
                             lo[r] = _mm512_fmadd_ps(x, w, lo[r]);
                             hi[r] = _mm512_fmadd_ps(y, w, hi[r]);
                         }
                     }
-                    #pragma GCC unroll 6
+                    #pragma GCC unroll 8
                     for (int r = 0; r < R; ++r) {
                         _mm512_storeu_ps(partial + r*D + j, lo[r]);
                         _mm512_storeu_ps(partial + r*D + j + 16, hi[r]);
@@ -10019,12 +10040,10 @@ static bool ts_dense_row_parity(const ggml_compute_params * p, ggml_tensor * dst
         // Each pair lies inside a single four-head KV group. Reuse both
         // half-to-float conversions across its six independent accumulators.
         if (n == 3 && nth == 1 && p->wsize >= 6*256*sizeof(float)) {
-            const int64_t counts[6] = {active[0],active[1],active[2],active[0],active[1],active[2]};
-            const int64_t widths[6] = {ext[0],ext[1],ext[2],ext[0],ext[1],ext[2]};
 #if defined(TENSELERATE_DENSE_TRACE)
             fprintf(stderr, "gqa6 %d %d %d\n", (int)active[0], (int)active[1], (int)active[2]);
 #endif
-            ts_owned_six(p,dst,counts,widths);
+            ts_owned_tile<3,2>(p, dst, active, ext);
             return true;
         }
 #endif
@@ -10122,6 +10141,21 @@ static bool ts_dense_row_compat(const ggml_compute_params * p, ggml_tensor * dst
 #endif
 #if defined(TENSELERATE_DENSE_SHAPE) && defined(TENSELERATE_DENSE_GROUPED) && defined(TENSELERATE_DENSE_TWO)
 #if defined(TENSELERATE_DENSE_GQA4) && TENSELERATE_DENSE_GQA4 && defined(TENSELERATE_DENSE_WIDE) && defined(__GNUC__) && defined(__x86_64__)
+#if defined(TENSELERATE_DENSE_SHORT_TILES) && TENSELERATE_DENSE_SHORT_TILES
+    // Each group shares a KV head. Keep all query normalizers independent.
+    if (n <= 2 && nth == 1 && p->wsize >= size_t(n)*4*256*sizeof(float) &&
+            __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512dq") &&
+            __builtin_cpu_supports("avx512vl")) {
+#if defined(TENSELERATE_DENSE_TRACE)
+        for (int row = 0; row < n; ++row) {
+            fprintf(stderr, "gqa4 %d %d\n", (int)active[row], (int)ext[row]);
+        }
+#endif
+        if (n == 1) { ts_owned_tile<1,4>(p, dst, active, ext); }
+        else        { ts_owned_tile<2,4>(p, dst, active, ext); }
+        return true;
+    }
+#else
     // One dense row has two groups of four heads. The validated K/V strides
     // ensure h..h+3 share h/4. Each query retains its own four-part reduction.
     // The compatibility workspace check above already covers four 256-wide vectors.
@@ -10138,6 +10172,7 @@ static bool ts_dense_row_compat(const ggml_compute_params * p, ggml_tensor * dst
         }
         return true;
     }
+#endif
 #endif
     // Reuse the validated grouped AVX2 helper for exactly two queries
     // and four workers. Keep all existing workspace and extent guards.
