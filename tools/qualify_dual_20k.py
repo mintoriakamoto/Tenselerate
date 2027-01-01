@@ -174,6 +174,13 @@ def check_completion(reply):
                 output_sha256=digest(json.dumps(output).encode()), **times)
 
 
+def check_model_files(logs):
+    # The loader can follow additional GGUFs even when only one path was supplied.
+    # The recorded model digest covers the single file provided to this tool.
+    require(not re.search(r"\badditional [1-9]\d* GGUFs metadata loaded\.", logs),
+            "additional GGUF files loaded outside the model digest")
+
+
 def do_work(proc, sock, log, args, result, computing, cancel):
     def ask(route, data=None):
         return request(sock, proc.pid, route, data)
@@ -194,6 +201,7 @@ def do_work(proc, sock, log, args, result, computing, cancel):
     require(props["total_slots"] == 1 and props["default_generation_settings"]["n_ctx"] >= CONTEXT
             and Path(props["model_path"]).resolve() == args.model, "unexpected model or context")
     logs = log.read_text(errors="replace")
+    check_model_files(logs)
     layers = re.findall(r"offloaded (\d+)/(\d+) layers to GPU", logs)
     memory = re.findall(r"\bCUDA0\s+model buffer size\s*=\s*([0-9.]+) MiB", logs)
     require(re.search(r"found 1 CUDA devices?\b", logs) and
@@ -220,7 +228,10 @@ def do_work(proc, sock, log, args, result, computing, cancel):
 
 def launch(args, result, env, folder):
     sock, log = folder / "server.sock", folder / "server.log"
-    command = [str(args.server), "-m", str(args.model), "--host", str(sock), "--parallel", "1",
+    # Backend INFO maps to trace level 4. Set it before parsing --device,
+    # which can initialize CUDA and emit the device inventory immediately.
+    command = [str(args.server), "--verbosity", "4", "-m", str(args.model),
+               "--host", str(sock), "--parallel", "1",
                "--ctx-size", str(CONTEXT), "--no-context-shift", "--cache-ram", "0",
                "--no-warmup", "--no-webui", "--log-colors", "off", "--fit", "off",
                "--device", "CUDA0", "--split-mode", "none", "--gpu-layers", "all"]

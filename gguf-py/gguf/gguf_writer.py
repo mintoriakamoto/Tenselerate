@@ -2,15 +2,15 @@ from __future__ import annotations
 
 import logging
 import os
-import shutil
 import struct
 import sys
 import tempfile
 from dataclasses import dataclass
 from enum import Enum, auto
 from math import prod
+from operator import index
 from pathlib import Path
-from io import BufferedWriter
+from io import BufferedWriter, FileIO
 from typing import IO, Any, Sequence, Mapping
 from string import ascii_letters, digits
 
@@ -21,6 +21,7 @@ from .constants import (
     GGUF_MAGIC,
     GGUF_VERSION,
     GGMLQuantizationType,
+    GGML_QUANT_SIZES,
     GGUFEndian,
     GGUFValueType,
     Keys,
@@ -35,6 +36,7 @@ from .quants import quant_shape_from_byte_shape
 logger = logging.getLogger(__name__)
 
 
+_PADDING_ZEROS = bytes(8192)
 SHARD_NAME_FORMAT = "{:s}-{:05d}-of-{:05d}.gguf"
 
 
@@ -44,6 +46,7 @@ class TensorInfo:
     dtype: GGMLQuantizationType
     nbytes: int
     tensor: np.ndarray[Any, Any] | None = None
+    spool_alignment: int | None = None
 
 
 @dataclass
@@ -60,6 +63,7 @@ class WriterState(Enum):
     KV_DATA = auto()
     TI_DATA = auto()
     WEIGHTS = auto()
+    FAILED  = auto()  # The previous append could not be rolled back.
 
 
 class GGUFWriter:
@@ -207,6 +211,8 @@ class GGUFWriter:
         total_splits = len(self.fout)
         self.kv_data.extend({} for _ in range(len(self.kv_data), total_splits))
         for i, kv_data in enumerate(self.kv_data):
+            if self.data_alignment != GGUF_DEFAULT_ALIGNMENT:
+                kv_data[Keys.General.ALIGNMENT] = GGUFValue(self.data_alignment, GGUFValueType.UINT32)
             kv_data[Keys.Split.LLM_KV_SPLIT_NO] = GGUFValue(i, GGUFValueType.UINT16)
             kv_data[Keys.Split.LLM_KV_SPLIT_COUNT] = GGUFValue(total_splits, GGUFValueType.UINT16)
             kv_data[Keys.Split.LLM_KV_SPLIT_TENSORS_COUNT] = GGUFValue(total_tensors, GGUFValueType.INT32)
@@ -275,12 +281,35 @@ class GGUFWriter:
         self.state = WriterState.TI_DATA
 
     def add_key_value(self, key: str, val: Any, vtype: GGUFValueType, sub_type: GGUFValueType | None = None) -> None:
+        mutable = self.state in (WriterState.NO_FILE, WriterState.EMPTY)
+        if key == Keys.General.ALIGNMENT:
+            if (vtype != GGUFValueType.UINT32 or isinstance(val, bool)
+                    or not isinstance(val, (int, np.integer))):
+                raise ValueError('Alignment requires a UINT32 integer')
+            val = int(val)
+            if not 0 < val <= 0xffffffff or val & (val - 1):
+                raise ValueError('Alignment must be a non-zero power of two in UINT32 range')
+            if not mutable:
+                if val == self.data_alignment:
+                    return
+                raise ValueError('Cannot change alignment after writing the GGUF header')
+            self.data_alignment = val
+        elif not mutable:
+            # Existing metadata values may still be revised before KV serialization.
+            if self.state is not WriterState.HEADER or key not in self.kv_data[0]:
+                raise ValueError('GGUF metadata counts or values have already been written')
         if any(key in kv_data for kv_data in self.kv_data):
             logger.warning(f'Duplicated key name {key!r}, overwriting it with new value {val!r} of type {vtype.name}')
 
         self.kv_data[0][key] = GGUFValue(value=val, type=vtype, sub_type=sub_type)
 
     def remove_key(self, key: str) -> None:
+        if self.state not in (WriterState.NO_FILE, WriterState.EMPTY):
+            if any(key in kv_data for kv_data in self.kv_data):
+                raise ValueError('Cannot remove a key after writing the GGUF header')
+            return
+        if key == Keys.General.ALIGNMENT:
+            self.data_alignment = GGUF_DEFAULT_ALIGNMENT
         for kv_data in self.kv_data:
             kv_data.pop(key, None)
 
@@ -341,6 +370,15 @@ class GGUFWriter:
         if any(name in tensors for tensors in self.tensors):
             raise ValueError(f'Duplicated tensor name {name!r}')
 
+        # Own the shape and normalize NumPy integer dimensions before any
+        # quantized-shape arithmetic (which must not wrap at NumPy widths).
+        tensor_shape = tuple(index(dim) for dim in tensor_shape)
+        tensor_nbytes = index(tensor_nbytes)
+        if any(dim < 0 or dim > 0xffffffffffffffff for dim in tensor_shape):
+            raise ValueError("Tensor dimensions must fit unsigned 64-bit GGUF metadata")
+        if not 0 <= tensor_nbytes <= 0xffffffffffffffff:
+            raise ValueError("Tensor byte length must fit unsigned 64-bit GGUF offsets")
+
         if raw_dtype is None:
             if tensor_dtype == np.float16:
                 dtype = GGMLQuantizationType.F16
@@ -361,7 +399,21 @@ class GGUFWriter:
         else:
             dtype = raw_dtype
             if tensor_dtype == np.uint8:
+                if not tensor_shape:
+                    raise ValueError("Raw quantized byte shape must have a row dimension")
                 tensor_shape = quant_shape_from_byte_shape(tensor_shape, raw_dtype)
+
+        # Validate logical geometry, not just the supplied payload length.
+        # Otherwise the reader derives a different length from the tensor
+        # descriptor, silently dropping bytes or spanning the next tensor.
+        if any(dim > 0xffffffffffffffff for dim in tensor_shape):
+            raise ValueError("Converted tensor dimensions exceed GGUF metadata range")
+        block_size, type_size = GGML_QUANT_SIZES[dtype]
+        if block_size != 1 and (not tensor_shape or tensor_shape[-1] % block_size != 0):
+            raise ValueError(f"Tensor {name!r} row is not aligned to its quantization block")
+        expected_nbytes = prod(tensor_shape) // block_size * type_size
+        if tensor_nbytes != expected_nbytes:
+            raise ValueError(f"Tensor {name!r} geometry expects {expected_nbytes} bytes, got {tensor_nbytes}")
 
         # make sure there is at least one tensor before splitting
         if len(self.tensors[-1]) > 0:
@@ -387,25 +439,53 @@ class GGUFWriter:
         if tensor_endianess != self.endianess:
             # Don't byteswap inplace since lazy copies cannot handle it
             tensor = tensor.byteswap(inplace=False)
-        if self.use_temp_file and self.temp_file is None:
-            fp = tempfile.SpooledTemporaryFile(mode="w+b", max_size=256 * 1024 * 1024)
-            fp.seek(0)
-            self.temp_file = fp
-
         shape: Sequence[int] = raw_shape if raw_shape is not None else tensor.shape
-        self.add_tensor_info(name, shape, tensor.dtype, tensor.nbytes, raw_dtype=raw_dtype)
+        if self.use_temp_file and self.temp_file is None:
+            # The staged payload and its padding must reach the same file
+            # before publishing the record. Do not defer a padding failure.
+            self.temp_file = tempfile.SpooledTemporaryFile(
+                mode="w+b", max_size=256 * 1024 * 1024, buffering=0)
 
-        if self.temp_file is None:
-            self.tensors[-1][name].tensor = tensor
+        spool = self.temp_file
+        position = spool.tell() if spool is not None else 0
+        shard_count = len(self.tensors)
+        self.add_tensor_info(name, shape, tensor.dtype, tensor.nbytes, raw_dtype=raw_dtype)
+        ti = self.tensors[-1][name]
+        if spool is None:
+            ti.tensor = tensor
             return
 
-        tensor.tofile(self.temp_file)
-        self.write_padding(self.temp_file, tensor.nbytes)
+        try:
+            tensor.tofile(spool)
+            if spool.tell() - position != ti.nbytes:
+                raise OSError(f"short write staging tensor {name!r}")
+            self.write_padding(spool, ti.nbytes)
+            ti.spool_alignment = self.data_alignment
+        except BaseException:
+            # Undo the registration, including any newly allocated shard.
+            self.tensors[-1].pop(name)
+            del self.tensors[shard_count:]
+            self._rollback_append(spool, position)
+            raise
 
-    def write_padding(self, fp: IO[bytes], n: int, align: int | None = None) -> None:
+    def _rollback_append(self, fp: IO[bytes] | FileIO, position: int) -> None:
+        try:
+            fp.seek(position)
+            fp.truncate(position)
+        except BaseException:
+            # Never let a retry append to an unrecoverable partial payload.
+            self.state = WriterState.FAILED
+            fp.close()
+            raise
+
+    def write_padding(self, fp: IO[bytes] | FileIO, n: int, align: int | None = None) -> None:
         pad = GGUFWriter.ggml_pad(n, align if align is not None else self.data_alignment) - n
-        if pad != 0:
-            fp.write(bytes([0] * pad))
+        # Bound temporary storage even when a model requests large alignment.
+        while pad > 0:
+            chunk = _PADDING_ZEROS[:pad]
+            if fp.write(chunk) != len(chunk):
+                raise OSError("short write while padding GGUF data")
+            pad -= len(chunk)
 
     def write_tensor_data(self, tensor: np.ndarray[Any, Any], tensor_endianess: GGUFEndian | None = None) -> None:
         if self.state is not WriterState.TI_DATA and self.state is not WriterState.WEIGHTS:
@@ -420,26 +500,67 @@ class GGUFWriter:
             # Don't byteswap inplace since lazy copies cannot handle it
             tensor = tensor.byteswap(inplace=False)
 
-        file_id = -1
-        for i, tensors in enumerate(self.tensors):
-            if len(tensors) > 0:
-                file_id = i
-                break
+        file_id = next((i for i, tensors in enumerate(self.tensors) if tensors), None)
+        if file_id is None:
+            raise ValueError('No pending tensor info to write')
 
         fout = self.fout[file_id]
 
-        # pop the first tensor info
+        # Validate before changing the pending queue or writing any bytes.
         first_tensor_name = next(iter(self.tensors[file_id]))
-        ti = self.tensors[file_id].pop(first_tensor_name)
-        assert ti.nbytes == tensor.nbytes
+        ti = self.tensors[file_id][first_tensor_name]
+        if ti.nbytes != tensor.nbytes:
+            raise ValueError(f'Tensor {first_tensor_name!r} expects {ti.nbytes} bytes, got {tensor.nbytes}')
 
-        self.write_padding(fout, fout.tell())
-        tensor.tofile(fout)
-        self.write_padding(fout, tensor.nbytes)
+        # Avoid buffered padding surviving a failed append. These outputs
+        # are opened in binary write mode. Drain pending metadata first.
+        fout.flush()
+        raw = fout.raw
+        if not isinstance(raw, FileIO):
+            raise TypeError("Streaming GGUF output requires an ordinary binary file")
+        position = raw.tell()
+        try:
+            self.write_padding(raw, position)
+            start = raw.tell()
+            tensor.tofile(raw)
+            if raw.tell() - start != ti.nbytes:
+                raise OSError(f"short write streaming tensor {first_tensor_name!r}")
+            self.write_padding(raw, ti.nbytes)
+        except BaseException:
+            self._rollback_append(raw, position)
+            raise
 
+        self.tensors[file_id].pop(first_tensor_name)
         self.state = WriterState.WEIGHTS
 
+    def _check_bulk_payloads(self) -> None:
+        # Check every shard before committing tensor metadata or releasing
+        # earlier tensors. The streaming API may still supply info-only rows.
+        expected = 0
+        for tensors in self.tensors:
+            for name, ti in tensors.items():
+                if self.temp_file is None:
+                    if ti.tensor is None or ti.tensor.nbytes != ti.nbytes:
+                        raise ValueError(f"missing or wrong-sized payload for tensor {name!r}")
+                else:
+                    if ti.spool_alignment is None:
+                        raise ValueError(f"temporary tensor spool missing staged tensor {name!r}")
+                    expected += self.ggml_pad(ti.nbytes, ti.spool_alignment)
+
+        if self.temp_file is not None:
+            position = self.temp_file.tell()
+            try:
+                actual = self.temp_file.seek(0, os.SEEK_END)
+            finally:
+                self.temp_file.seek(position)
+            if actual < expected:
+                raise ValueError("temporary tensor spool ended before expected shard payload")
+            if actual > expected:
+                raise ValueError("temporary tensor spool has unexpected trailing data")
+
     def write_tensors_to_file(self, *, progress: bool = False) -> None:
+        if self.state is WriterState.KV_DATA:
+            self._check_bulk_payloads()
         self.write_ti_data_to_file()
 
         assert self.fout is not None
@@ -483,11 +604,41 @@ class GGUFWriter:
                     self.write_padding(fout, ti.nbytes)
                     ti.tensor = None
         else:
-            self.temp_file.seek(0)
+            spool = self.temp_file
+            spool.seek(0)
 
-            shutil.copyfileobj(self.temp_file, self.fout[0 if not self.small_first_shard else 1])
-            self.flush()
-            self.temp_file.close()
+            # Spool layout is the concatenation of padded tensors in insertion
+            # order, including across shard boundaries. Copy exactly each shard's
+            # payload without loading the entire model into memory.
+            try:
+                def copy_exact(fout, remaining):
+                    while remaining:
+                        chunk = spool.read(min(remaining, 1024 * 1024))
+                        if not chunk:
+                            raise ValueError("temporary tensor spool ended before expected shard payload")
+                        if fout is not None and fout.write(chunk) != len(chunk):
+                            raise ValueError("short write while copying temporary tensor spool")
+                        remaining -= len(chunk)
+
+                for fout, tensors in zip(self.fout, self.tensors):
+                    if all(ti.spool_alignment == self.data_alignment for ti in tensors.values()):
+                        # Common path: keep the existing single bounded shard copy.
+                        copy_exact(fout, sum(self.ggml_pad(ti.nbytes, self.data_alignment)
+                                             for ti in tensors.values()))
+                    else:
+                        # Alignment may change after tensors were staged. Consume
+                        # their original padding, then emit the final file padding.
+                        for ti in tensors.values():
+                            if ti.spool_alignment is None:
+                                raise ValueError("temporary tensor spool missing staged tensor")
+                            copy_exact(fout, ti.nbytes)
+                            copy_exact(None, self.ggml_pad(ti.nbytes, ti.spool_alignment) - ti.nbytes)
+                            self.write_padding(fout, ti.nbytes)
+                if spool.read(1):
+                    raise ValueError("temporary tensor spool has unexpected trailing data")
+                self.flush()
+            finally:
+                spool.close()
 
         self.state = WriterState.WEIGHTS
 
@@ -497,10 +648,14 @@ class GGUFWriter:
             fout.flush()
 
     def close(self) -> None:
-        if self.fout is not None:
-            for fout in self.fout:
-                fout.close()
-            self.fout = None
+        try:
+            if self.fout is not None:
+                for fout in self.fout:
+                    fout.close()
+                self.fout = None
+        finally:
+            if self.temp_file is not None and not self.temp_file.closed:
+                self.temp_file.close()
 
     def add_type(self, type_name: str) -> None:
         self.add_string(Keys.General.TYPE, type_name)
@@ -512,9 +667,6 @@ class GGUFWriter:
         self.add_uint32(Keys.General.QUANTIZATION_VERSION, quantization_version)
 
     def add_custom_alignment(self, alignment: int) -> None:
-        if alignment <= 0 or (alignment & (alignment - 1)) != 0:
-            raise ValueError('Invalid alignment: must be a non-zero power of two')
-        self.data_alignment = alignment
         self.add_uint32(Keys.General.ALIGNMENT, alignment)
 
     def add_file_type(self, ftype: int) -> None:
