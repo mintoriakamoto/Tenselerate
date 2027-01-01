@@ -16,6 +16,7 @@ import sys
 import tempfile
 import threading
 import time
+from typing import Any, Dict, List
 import uuid
 import xml.etree.ElementTree as ET
 
@@ -43,7 +44,8 @@ def file_digest(path):
 
 def bdf(value):
     match = re.fullmatch(r"(?:0000)?(0000:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7])", value.lower())
-    require(match, "invalid PCI address")
+    if match is None:
+        raise ValueError("invalid PCI address")
     return match[1]
 
 
@@ -69,7 +71,8 @@ def inspect_card(bus):
     uid = gpu.findtext("uuid", "")
     require(uid.startswith("GPU-") and str(uuid.UUID(uid[4:])) == uid[4:], "invalid GPU UUID")
     procs = gpu.find("processes")
-    require(procs is not None and not (procs.text or "").strip(), "missing process telemetry")
+    if procs is None or (procs.text or "").strip():
+        raise ValueError("missing process telemetry")
     apps = [{"pid": int(p.findtext("pid", "")), "mib": quantity(p, "used_memory", "MiB")}
             for p in procs.findall("process_info") if "C" in p.findtext("type", "")]
     return dict(uuid=uid, driver=root.findtext("driver_version"), compute=apps,
@@ -330,15 +333,15 @@ def main():
     parser.add_argument("--bdf", choices=BDFS, help="select one card instead of both")
     args = parser.parse_args()
     args.text = None
-    report = dict(status="BLOCKED", revision=args.revision, context=CONTEXT, cards=[])
+    rows: List[Dict[str, Any]] = []
+    report: Dict[str, Any] = dict(status="BLOCKED", revision=args.revision, context=CONTEXT, cards=rows)
     for bus in ([args.bdf] if args.bdf else BDFS):
-        row = dict(bdf=bus, status="BLOCKED")
-        report["cards"].append(row)
+        row: Dict[str, Any] = dict(bdf=bus, status="BLOCKED")
+        rows.append(row)
         try:
             qualify(args, row)
         except Exception as exc:
             row.update(status="FAILED" if "pid" in row else "BLOCKED", reason=str(exc)[:256])
-    rows = report["cards"]
     if all(row["status"] == "INVENTORY_ONLY" for row in rows):
         report["status"] = "INVENTORY_ONLY"
     if all(row["status"] == "PASS" for row in rows):
