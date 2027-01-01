@@ -8839,6 +8839,7 @@ void ggml_compute_forward_top_k(
     }
 }
 
+template<bool ts_wide_values = false>
 static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const ggml_compute_params * params,
         ggml_tensor * dst,
@@ -8940,7 +8941,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         ggml_fp16_t * VKQ16 = (ggml_fp16_t *) (VKQ32 + 1*DV); // (temporary) FP16 VKQ accumulator
         ggml_fp16_t * Q_q   = (ggml_fp16_t *) (VKQ32 + 2*DV); // (temporary) buffer for Q converted to quantized/FP16
 
-        if (v->type == GGML_TYPE_F16) {
+        if (!ts_wide_values && v->type == GGML_TYPE_F16) {
             memset(VKQ16, 0, DV*sizeof(ggml_fp16_t));
         } else {
             memset(VKQ32, 0, DV*sizeof(float));
@@ -8957,7 +8958,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const int iv2 = iq2 / rv2;
 
         const float * pq = (const float *) ((char *) q->data + (iq1*nbq1 + iq2*nbq2 + iq3*nbq3));
-        q_to_vec_dot(pq, Q_q, DK);
+        if (!ts_wide_values) { q_to_vec_dot(pq, Q_q, DK); }
 
         // online softmax / attention
         // loop over n_kv and n_head_kv
@@ -8972,7 +8973,27 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
             float s; // KQ value
 
             const char * k_data = (const char *) k->data + ( ic*nbk1 + ik2*nbk2 + ik3*nbk3);
-            kq_vec_dot(DK, &s, 0, k_data, 0, Q_q, 0, 1);
+#if defined(TENSELERATE_DENSE_ROW_PARITY) && defined(__AVX2__) && defined(__F16C__) && defined(__FMA__) && !defined(__AVX512F__)
+            if (ts_wide_values) {
+                // The guarded 256-wide path preserves FP32 queries. Match the
+                // archive's four-way AVX dot and horizontal reduction exactly.
+                __m256 acc[4] = {};
+                for (int j = 0; j < 256; j += 32) {
+                    for (int lane = 0; lane < 4; ++lane) {
+                        const int u = j + 8*lane;
+                        const __m128i packed = _mm_loadu_si128((const __m128i *)(k_data + 2*u));
+                        acc[lane] = _mm256_fmadd_ps(_mm256_cvtph_ps(packed), _mm256_loadu_ps(pq + u), acc[lane]);
+                    }
+                }
+                const __m256 pairs = _mm256_add_ps(_mm256_add_ps(acc[0], acc[1]), _mm256_add_ps(acc[2], acc[3]));
+                __m128 z = _mm_add_ps(_mm256_castps256_ps128(pairs), _mm256_extractf128_ps(pairs, 1));
+                z = _mm_add_ps(z, _mm_movehl_ps(z, z));
+                s = _mm_cvtss_f32(_mm_add_ss(z, _mm_movehdup_ps(z)));
+            } else
+#endif
+            {
+                kq_vec_dot(DK, &s, 0, k_data, 0, Q_q, 0, 1);
+            }
 
             s = s*scale; // scale KQ value
 
@@ -8989,7 +9010,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
 
             const char * v_data = ((const char *) v->data + (ic*nbv1 + iv2*nbv2 + iv3*nbv3));
 
-            if (v->type == GGML_TYPE_F16) {
+            if (!ts_wide_values && v->type == GGML_TYPE_F16) {
                 if (s > M) {
                     // s is new maximum, ms < 1.0f, vs == expf(s - s) == 1.0f
                     M = s;
@@ -9018,6 +9039,16 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
                 }
 
                 // V += v*expf(s - M)
+#if defined(TENSELERATE_DENSE_ROW_PARITY) && defined(__AVX2__) && defined(__F16C__) && defined(__FMA__) && !defined(__AVX512F__)
+                if (ts_wide_values) {
+                    const __m256 weight = _mm256_set1_ps(vs);
+                    for (int j = 0; j < 256; j += 8) {
+                        const __m128i half = _mm_loadu_si128((const __m128i *)(v_data + 2*j));
+                        const __m256 acc = _mm256_loadu_ps(VKQ32 + j);
+                        _mm256_storeu_ps(VKQ32 + j, _mm256_fmadd_ps(_mm256_cvtph_ps(half), weight, acc));
+                    }
+                } else
+#endif
                 if (v_to_float) {
                     v_to_float(v_data, V32, DV);
                     ggml_vec_mad_f32(DV, VKQ32, V32, vs);
@@ -9030,7 +9061,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
             S = S*ms + vs; // scale and increment sum with partial sum
         }
 
-        if (v->type == GGML_TYPE_F16) {
+        if (!ts_wide_values && v->type == GGML_TYPE_F16) {
             for (int64_t d = 0; d < DV; ++d) {
                 VKQ32[d] = GGML_CPU_FP16_TO_FP32(VKQ16[d]);
             }
@@ -9573,6 +9604,581 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     }
 }
 
+#if defined(TENSELERATE_DENSE_ROW_PARITY) && defined(__AVX2__) && defined(__F16C__) && defined(__FMA__) && !defined(__AVX512F__)
+#if defined(TENSELERATE_DENSE_GROUPED)
+// Validated dense F16 mask. The owner of each head visits its keys once,
+// sharing conversions across R rows with independent partition boundaries.
+template<int R>
+static void ts_owned_queries(const ggml_compute_params * p, ggml_tensor * dst,
+                             const int64_t * active, const int64_t * ext) {
+    const auto * q = dst->src[0], * k = dst->src[1], * v = dst->src[2];
+    const int D = 256;
+    float * partial = (float *) p->wdata + p->ith*R*D;
+    for (int h = p->ith; h < 8; h += p->nth) {
+        const float * query[R];
+        float * result[R];
+        float M[R], S[R], max_all[R], sum_all[R];
+        int edge[R];
+        memset(partial, 0, R*D*sizeof(float));
+        for (int r = 0; r < R; ++r) {
+            query[r] = (const float *) ((char *) q->data + h*q->nb[2] + r*q->nb[1]);
+            result[r] = (float *) ((char *) dst->data + h*dst->nb[1] + r*dst->nb[2]);
+            memset(result[r], 0, D*sizeof(float));
+            M[r] = max_all[r] = -INFINITY;
+            S[r] = sum_all[r] = 0.f;
+            edge[r] = (int) ext[r]/4;
+        }
+        for (int i = 0; i < active[R-1]; ++i) {
+            const char * key = (const char *) k->data + i*k->nb[1] + (h/4)*k->nb[2];
+            const char * val = (const char *) v->data + i*v->nb[1] + (h/4)*v->nb[2];
+            __m256 acc[R][4] = {};
+            for (int j = 0; j < D; j += 32) {
+                for (int lane = 0; lane < 4; ++lane) {
+                    const int u = j + 8*lane;
+                    const __m256 x = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(key + 2*u)));
+                    for (int r = 0; r < R; ++r) {
+                        acc[r][lane] = _mm256_fmadd_ps(x, _mm256_loadu_ps(query[r]+u), acc[r][lane]);
+                    }
+                }
+            }
+            float weight[R];
+            for (int r = 0; r < R; ++r) {
+                if (i >= active[r]) { weight[r] = 0.f; continue; }
+                const __m256 * a = acc[r];
+                const __m256 pairs = _mm256_add_ps(_mm256_add_ps(a[0],a[1]),_mm256_add_ps(a[2],a[3]));
+                __m128 z = _mm_add_ps(_mm256_castps256_ps128(pairs),_mm256_extractf128_ps(pairs,1));
+                z = _mm_add_ps(z,_mm_movehl_ps(z,z));
+                const float s = _mm_cvtss_f32(_mm_add_ss(z,_mm_movehdup_ps(z)))*0.0625f + 0.f;
+                float ms = 1.f;
+                if (s > M[r]) {
+                    ms = expf(M[r] - s);
+                    M[r] = s;
+                    ggml_vec_scale_f32(D, partial+r*D, ms);
+                    weight[r] = 1.f;
+                } else {
+                    weight[r] = expf(s - M[r]);
+                }
+                S[r] = fmaf(S[r], ms, weight[r]);
+            }
+            for (int j = 0; j < D; j += 8) {
+                const __m256 x = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(val + 2*j)));
+                for (int r = 0; r < R; ++r) {
+                    if (i >= active[r]) { continue; }
+                    float * y = partial + r*D + j;
+                    _mm256_storeu_ps(y, _mm256_fmadd_ps(x, _mm256_set1_ps(weight[r]), _mm256_loadu_ps(y)));
+                }
+            }
+            for (int r = 0; r < R; ++r) {
+                if (i >= active[r] || (i+1 != edge[r] && i+1 != active[r])) { continue; }
+                // Merge nonempty chunks in the serial reference order.
+                const float mx = fmaxf(max_all[r], M[r]);
+                const float so = expf(max_all[r]-mx), sn = expf(M[r]-mx);
+                for (int j = 0; j < D; ++j) {
+                    result[r][j] = fmaf(result[r][j], so, partial[r*D+j]*sn);
+                }
+                sum_all[r] = fmaf(sum_all[r], so, S[r]*sn);
+                max_all[r] = mx;
+                edge[r] += (int) ext[r]/4;
+                M[r] = -INFINITY;
+                S[r] = 0.f;
+                memset(partial+r*D, 0, D*sizeof(float));
+            }
+        }
+        for (int r = 0; r < R; ++r) {
+            if (sum_all[r] != 0.0f) { ggml_vec_scale_f32(D, result[r], 1.f/sum_all[r]); }
+        }
+    }
+}
+
+#if defined(TENSELERATE_DENSE_WIDE) && defined(__GNUC__) && defined(__x86_64__)
+template<int R, bool by_head = false>
+__attribute__((target("avx512f,avx512dq,avx512vl")))
+static void ts_owned_wide(const ggml_compute_params * p, ggml_tensor * dst,
+                             const int64_t * active, const int64_t * ext, int row = 0) {
+    const auto * q = dst->src[0], * k = dst->src[1], * v = dst->src[2];
+    const int D = 256;
+    float * partial = (float *) p->wdata + p->ith*R*D;
+    static_assert(!by_head || R == 2 || R == 4, "head tile must divide four");
+    constexpr int step = by_head ? R : 1;
+    for (int h = step*p->ith; h < 8; h += step*p->nth) {
+        const float * query[R];
+        float * result[R];
+        float M[R], S[R], max_all[R], sum_all[R];
+        int edge[R];
+        memset(partial, 0, R*D*sizeof(float));
+        for (int r = 0; r < R; ++r) {
+            query[r] = (const float *) ((char *) q->data + row*q->nb[1] + h*q->nb[2] + r*(by_head ? q->nb[2] : q->nb[1]));
+            result[r] = (float *) ((char *) dst->data + row*dst->nb[2] + h*dst->nb[1] + r*(by_head ? dst->nb[1] : dst->nb[2]));
+            memset(result[r], 0, D*sizeof(float));
+            M[r] = max_all[r] = -INFINITY;
+            S[r] = sum_all[r] = 0.f;
+            edge[r] = (int) ext[r]/4;
+        }
+        for (int i = 0; i < active[R-1]; ++i) {
+            const char * key = (const char *) k->data + i*k->nb[1] + (h/4)*k->nb[2];
+            const char * val = (const char *) v->data + i*v->nb[1] + (h/4)*v->nb[2];
+            // Retain four 8-lane accumulation chains in two 16-lane registers.
+            __m512 acc[R][2] = {};
+            for (int j = 0; j < D; j += 32) {
+                for (int lane = 0; lane < 2; ++lane) {
+                    const int u = j + 16*lane;
+                    const __m512 x = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(key + 2*u)));
+                    for (int r = 0; r < R; ++r) {
+                        acc[r][lane] = _mm512_fmadd_ps(x, _mm512_loadu_ps(query[r]+u), acc[r][lane]);
+                    }
+                }
+            }
+            float weight[R];
+            for (int r = 0; r < R; ++r) {
+                if (i >= active[r]) { weight[r] = 0.f; continue; }
+                const __m512 * a = acc[r];
+                const __m256 left  = _mm256_add_ps(_mm512_castps512_ps256(a[0]),_mm512_extractf32x8_ps(a[0],1));
+                const __m256 right = _mm256_add_ps(_mm512_castps512_ps256(a[1]),_mm512_extractf32x8_ps(a[1],1));
+                const __m256 pairs = _mm256_add_ps(left,right);
+                __m128 z = _mm_add_ps(_mm256_castps256_ps128(pairs),_mm256_extractf128_ps(pairs,1));
+                z = _mm_add_ps(z,_mm_movehl_ps(z,z));
+                const float s = _mm_cvtss_f32(_mm_add_ss(z,_mm_movehdup_ps(z)))*0.0625f + 0.f;
+                float ms = 1.f;
+                if (s > M[r]) {
+                    ms = expf(M[r] - s);
+                    M[r] = s;
+                    ggml_vec_scale_f32(D, partial+r*D, ms);
+                    weight[r] = 1.f;
+                } else {
+                    weight[r] = expf(s - M[r]);
+                }
+                S[r] = fmaf(S[r], ms, weight[r]);
+            }
+            for (int j = 0; j < D; j += 16) {
+                const __m512 x = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(val + 2*j)));
+                for (int r = 0; r < R; ++r) {
+                    if (i >= active[r]) { continue; }
+                    float * y = partial + r*D + j;
+                    _mm512_storeu_ps(y, _mm512_fmadd_ps(x, _mm512_set1_ps(weight[r]), _mm512_loadu_ps(y)));
+                }
+            }
+            for (int r = 0; r < R; ++r) {
+                if (i >= active[r] || (i+1 != edge[r] && i+1 != active[r])) { continue; }
+                // Merge nonempty chunks in the serial reference order.
+                const float mx = fmaxf(max_all[r], M[r]);
+                const float so = expf(max_all[r]-mx), sn = expf(M[r]-mx);
+                for (int j = 0; j < D; ++j) {
+                    result[r][j] = fmaf(result[r][j], so, partial[r*D+j]*sn);
+                }
+                sum_all[r] = fmaf(sum_all[r], so, S[r]*sn);
+                max_all[r] = mx;
+                edge[r] += (int) ext[r]/4;
+                M[r] = -INFINITY;
+                S[r] = 0.f;
+                memset(partial+r*D, 0, D*sizeof(float));
+            }
+        }
+        for (int r = 0; r < R; ++r) {
+            if (sum_all[r] != 0.0f) { ggml_vec_scale_f32(D, result[r], 1.f/sum_all[r]); }
+        }
+    }
+}
+
+__attribute__((target("avx512f,avx512dq,avx512vl")))
+static void ts_owned_six(const ggml_compute_params * p, ggml_tensor * dst,
+                             const int64_t * active, const int64_t * ext) {
+    constexpr int R = 6;
+    const auto * q = dst->src[0], * k = dst->src[1], * v = dst->src[2];
+    const int D = 256;
+    float * partial = (float *) p->wdata + p->ith*R*D;
+    constexpr int step = 2;
+    for (int h = step*p->ith; h < 8; h += step*p->nth) {
+        const float * query[R];
+        float * result[R];
+        float M[R], S[R], max_all[R], sum_all[R];
+        int edge[R];
+        memset(partial, 0, R*D*sizeof(float));
+        for (int r = 0; r < R; ++r) {
+            const int head = h + r/3;
+            const int pos  = r%3;
+            query[r] = (const float *) ((const char *) q->data + head*q->nb[2] + pos*q->nb[1]);
+            result[r] = (float *) ((char *) dst->data + head*dst->nb[1] + pos*dst->nb[2]);
+            memset(result[r], 0, D*sizeof(float));
+            M[r] = max_all[r] = -INFINITY;
+            S[r] = sum_all[r] = 0.f;
+            edge[r] = (int) ext[r]/4;
+        }
+        for (int start = 0; start < active[R-1]; ) {
+            // A tile must end before any active row merges a partition.
+            constexpr int tile = 12;
+            int stop = std::min(start + tile, (int) active[R-1]);
+            for (int r = 0; r < R; ++r) {
+                if (start < active[r]) {
+                    stop = std::min(stop, std::min(edge[r], (int) active[r]));
+                }
+            }
+            float weights[tile][R], factors[tile][R];
+            bool rescale = false;
+            for (int u = 0; u < stop - start; ++u) {
+                const int i = start + u;
+                const char * key = (const char *) k->data + i*k->nb[1] + (h/4)*k->nb[2];
+                // Retain four 8-lane accumulation chains in two 16-lane registers.
+                __m512 acc[R][2] = {};
+                for (int j = 0; j < D; j += 32) {
+                    for (int lane = 0; lane < 2; ++lane) {
+                        const int col = j + 16*lane;
+                        const __m512 x = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(key + 2*col)));
+                        #pragma GCC unroll 6
+                        for (int r = 0; r < R; ++r) {
+                            acc[r][lane] = _mm512_fmadd_ps(x, _mm512_loadu_ps(query[r]+col), acc[r][lane]);
+                        }
+                    }
+                }
+                float score[R];
+                #pragma GCC unroll 6
+                for (int r = 0; r < R; ++r) {
+                    const __m512 * a = acc[r];
+                    const __m256 left  = _mm256_add_ps(_mm512_castps512_ps256(a[0]),_mm512_extractf32x8_ps(a[0],1));
+                    const __m256 right = _mm256_add_ps(_mm512_castps512_ps256(a[1]),_mm512_extractf32x8_ps(a[1],1));
+                    const __m256 pairs = _mm256_add_ps(left,right);
+                    __m128 z = _mm_add_ps(_mm256_castps256_ps128(pairs),_mm256_extractf128_ps(pairs,1));
+                    z = _mm_add_ps(z,_mm_movehl_ps(z,z));
+                    score[r] = _mm_cvtss_f32(_mm_add_ss(z,_mm_movehdup_ps(z)))*0.0625f + 0.f;
+                }
+                for (int r = 0; r < R; ++r) {
+                    if (i >= active[r]) { continue; }
+                    const float s = score[r];
+                    float ms = 1.f;
+                    if (s > M[r]) {
+                        ms = expf(M[r] - s);
+                        M[r] = s;
+                        rescale = true;
+                        weights[u][r] = 1.f;
+                    } else {
+                        weights[u][r] = expf(s - M[r]);
+                    }
+                    factors[u][r] = ms;
+                    S[r] = fmaf(S[r], ms, weights[u][r]);
+                }
+            }
+            const char * values = (const char *) v->data + start*v->nb[1] + (h/4)*v->nb[2];
+            if (start < active[0]) {
+                // Hold six output rows of 32 channels in registers across this KV tile.
+                for (int j = 0; j < D; j += 32) {
+                    __m512 lo[R], hi[R];
+                    #pragma GCC unroll 6
+                    for (int r = 0; r < R; ++r) {
+                        lo[r] = _mm512_loadu_ps(partial + r*D + j);
+                        hi[r] = _mm512_loadu_ps(partial + r*D + j + 16);
+                    }
+                    for (int u = 0; u < stop - start; ++u) {
+                        const char * val = values + u*v->nb[1] + 2*j;
+                        const __m512 x = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)val));
+                        const __m512 y = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(val+32)));
+                        if (rescale) {
+                            #pragma GCC unroll 6
+                            for (int r = 0; r < R; ++r) {
+                                const __m512 f = _mm512_set1_ps(factors[u][r]);
+                                lo[r] = _mm512_mul_ps(lo[r], f);
+                                hi[r] = _mm512_mul_ps(hi[r], f);
+                            }
+                        }
+                        #pragma GCC unroll 6
+                        for (int r = 0; r < R; ++r) {
+                            const __m512 w = _mm512_set1_ps(weights[u][r]);
+                            lo[r] = _mm512_fmadd_ps(x, w, lo[r]);
+                            hi[r] = _mm512_fmadd_ps(y, w, hi[r]);
+                        }
+                    }
+                    #pragma GCC unroll 6
+                    for (int r = 0; r < R; ++r) {
+                        _mm512_storeu_ps(partial + r*D + j, lo[r]);
+                        _mm512_storeu_ps(partial + r*D + j + 16, hi[r]);
+                    }
+                }
+            } else {
+                for (int u = 0; u < stop - start; ++u) {
+                    const int i = start + u;
+                    const char * val = values + u*v->nb[1];
+                    if (rescale) {
+                        for (int r = 0; r < R; ++r) {
+                            if (i < active[r]) { ggml_vec_scale_f32(D, partial+r*D, factors[u][r]); }
+                        }
+                    }
+                    for (int j = 0; j < D; j += 16) {
+                        const __m512 x = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(val + 2*j)));
+                        for (int r = 0; r < R; ++r) {
+                            if (i >= active[r]) { continue; }
+                            float * y = partial + r*D + j;
+                            _mm512_storeu_ps(y, _mm512_fmadd_ps(x, _mm512_set1_ps(weights[u][r]), _mm512_loadu_ps(y)));
+                        }
+                    }
+                }
+            }
+            const int i = stop - 1;
+            start = stop;
+            for (int r = 0; r < R; ++r) {
+                if (i >= active[r] || (i+1 != edge[r] && i+1 != active[r])) { continue; }
+                // Merge nonempty chunks in the serial reference order.
+                const float mx = fmaxf(max_all[r], M[r]);
+                const float so = expf(max_all[r]-mx), sn = expf(M[r]-mx);
+                for (int j = 0; j < D; ++j) {
+                    result[r][j] = fmaf(result[r][j], so, partial[r*D+j]*sn);
+                }
+                sum_all[r] = fmaf(sum_all[r], so, S[r]*sn);
+                max_all[r] = mx;
+                edge[r] += (int) ext[r]/4;
+                M[r] = -INFINITY;
+                S[r] = 0.f;
+                memset(partial+r*D, 0, D*sizeof(float));
+            }
+        }
+        for (int r = 0; r < R; ++r) {
+            if (sum_all[r] != 0.0f) { ggml_vec_scale_f32(D, result[r], 1.f/sum_all[r]); }
+        }
+    }
+}
+
+#endif
+// Opt-in CPU reference for the captured dense Qwen layer. Shape alone is
+// insufficient. Derive every extent from the current execution's mask.
+// GGML owns the tensors and keeps all inputs immutable through the barrier.
+static bool ts_dense_row_parity(const ggml_compute_params * p, ggml_tensor * dst) {
+    const ggml_tensor * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * m = dst->src[3];
+    if (p->use_ref || !p->wdata || !q || !k || !v || !m || !q->data ||
+            !k->data || !v->data || !m->data || !dst->data) {
+        return false;
+    }
+    for (int i = 4; i < GGML_MAX_SRC; ++i) {
+        if (dst->src[i]) { return false; } // no sinks, row indirection, or side inputs
+    }
+    const int64_t n = q->ne[1], cap = k->ne[1];
+    const int nth = p->nth;
+    if ((nth != 1 && nth != 2 && nth != 4 && nth != 8) ||
+            n < 1 || n > 3 || (cap != 512 && cap != 768) ||
+            q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 ||
+            v->type != GGML_TYPE_F16 || m->type != GGML_TYPE_F16 ||
+            dst->type != GGML_TYPE_F32 || q->ne[0] != 256 || q->ne[2] != 8 ||
+            q->ne[3] != 1 || q->nb[0] != 4 || q->nb[1] != 8192 || q->nb[2] != 1024 ||
+            dst->ne[0] != 256 || dst->ne[1] != 8 || dst->ne[2] != n || dst->ne[3] != 1 ||
+            !ggml_is_contiguous(dst) || m->ne[0] != cap || m->ne[1] != n ||
+            m->ne[2] != 1 || m->ne[3] != 1 || m->nb[0] != 2 || m->nb[1] != size_t(cap)*2) {
+        return false;
+    }
+    for (const ggml_tensor * t : { k, v }) {
+        if (t->ne[0] != 256 || t->ne[1] != cap || t->ne[2] != 2 || t->ne[3] != 1 ||
+                t->nb[0] != 2 || t->nb[1] != 1024 || t->nb[2] != 512) {
+            return false;
+        }
+    }
+    // Names constrain this experimental switch to the captured producer.
+    // They are not evidence of cache ownership or a replacement for masks.
+    if (strncmp(k->name, "cache_k_l3 ", 11) || strncmp(v->name, "cache_v_l3 ", 11) ||
+            strncmp(q->name, "Qcur-3 ", 7) || strcmp(m->name, "attn_inp_kq_mask")) {
+        return false;
+    }
+    for (size_t i = 4; i < sizeof(dst->op_params)/sizeof(dst->op_params[0]); ++i) {
+        if (dst->op_params[i] != 0) { return false; }
+    }
+    float op[3];
+    memcpy(op, dst->op_params, sizeof(op));
+    if (op[0] != 0.0625f || op[1] != 0.0f || op[2] != 0.0f ||
+            ggml_flash_attn_ext_get_prec(dst) != GGML_PREC_F32) {
+        return false;
+    }
+    const size_t needed = sizeof(float)*nth*size_t(n)*256;
+    if (p->wsize < needed) { return false; }
+
+    int64_t active[3] = {}, ext[3] = {};
+    for (int64_t r = 0; r < n; ++r) {
+        const char * mask = (const char *) m->data + r*m->nb[1];
+        for (int64_t j = 0; j < cap; ++j) {
+            uint16_t bits;
+            memcpy(&bits, mask + 2*j, sizeof(bits));
+            if (bits == 0 && active[r] == j) {
+                ++active[r];
+            } else if (bits != 0xfc00u) { // only negative infinity beyond the prefix
+                return false;
+            }
+        }
+        ext[r] = ((active[r] + 255)/256)*256;
+        if (ext[r] < 512 || ext[r] > cap || (r > 0 && active[r] != active[r-1] + 1)) {
+            return false;
+        }
+    }
+    if (ext[n-1] != cap) { return false; }
+#if defined(TENSELERATE_DENSE_TRACE)
+    if (p->ith == 0) {
+        fprintf(stderr, "dense %d %d %d %d %d %d %zu %zu\n",
+                (int)active[0], (int)active[1], (int)active[2],
+                (int)ext[0], (int)ext[1], (int)ext[2], needed, p->wsize);
+    }
+#endif
+#if defined(TENSELERATE_DENSE_WIDE) && defined(__GNUC__) && defined(__x86_64__)
+    if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512dq") &&
+            __builtin_cpu_supports("avx512vl")) {
+#if defined(TENSELERATE_DENSE_TRACE)
+        if (p->ith == 0) { fprintf(stderr, "dense_width 512\n"); }
+#endif
+#if defined(TENSELERATE_DENSE_GQA4) && TENSELERATE_DENSE_GQA4
+        // Each pair lies inside a single four-head KV group. Reuse both
+        // half-to-float conversions across its six independent accumulators.
+        if (n == 3 && nth == 1 && p->wsize >= 6*256*sizeof(float)) {
+            const int64_t counts[6] = {active[0],active[1],active[2],active[0],active[1],active[2]};
+            const int64_t widths[6] = {ext[0],ext[1],ext[2],ext[0],ext[1],ext[2]};
+#if defined(TENSELERATE_DENSE_TRACE)
+            fprintf(stderr, "gqa6 %d %d %d\n", (int)active[0], (int)active[1], (int)active[2]);
+#endif
+            ts_owned_six(p,dst,counts,widths);
+            return true;
+        }
+#endif
+        if (n == 3) { ts_owned_wide<3>(p,dst,active,ext); }
+        else if (n == 2) { ts_owned_wide<2>(p,dst,active,ext); }
+        else { ts_owned_wide<1>(p,dst,active,ext); }
+        return true;
+    }
+#endif
+#if defined(TENSELERATE_DENSE_TRACE)
+    if (p->ith == 0) { fprintf(stderr, "dense_width 256\n"); }
+#endif
+    if (n == 3) { ts_owned_queries<3>(p,dst,active,ext); }
+    else if (n == 2) { ts_owned_queries<2>(p,dst,active,ext); }
+    else { ts_owned_queries<1>(p,dst,active,ext); }
+    return true;
+}
+#endif // TENSELERATE_DENSE_GROUPED
+#if !defined(TENSELERATE_DENSE_GROUPED) || defined(TENSELERATE_DENSE_SHAPE)
+// Opt-in CPU reference for the captured dense Qwen layer. Shape alone is
+// insufficient. Derive every extent from the current execution's mask.
+// GGML owns the tensors and keeps all inputs immutable through the barrier.
+static bool ts_dense_row_compat(const ggml_compute_params * p, ggml_tensor * dst) {
+    const ggml_tensor * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * m = dst->src[3];
+    if (p->use_ref || !p->wdata || !q || !k || !v || !m || !q->data ||
+            !k->data || !v->data || !m->data || !dst->data) {
+        return false;
+    }
+    for (int i = 4; i < GGML_MAX_SRC; ++i) {
+        if (dst->src[i]) { return false; } // no sinks, row indirection, or side inputs
+    }
+    const int64_t n = q->ne[1], cap = k->ne[1];
+    const int nth = p->nth;
+    if ((nth != 1 && nth != 2 && nth != 4 && nth != 8) ||
+            n < 1 || n > 3 || (cap != 512 && cap != 768) ||
+            q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 ||
+            v->type != GGML_TYPE_F16 || m->type != GGML_TYPE_F16 ||
+            dst->type != GGML_TYPE_F32 || q->ne[0] != 256 || q->ne[2] != 8 ||
+            q->ne[3] != 1 || q->nb[0] != 4 || q->nb[1] != 8192 || q->nb[2] != 1024 ||
+            dst->ne[0] != 256 || dst->ne[1] != 8 || dst->ne[2] != n || dst->ne[3] != 1 ||
+            !ggml_is_contiguous(dst) || m->ne[0] != cap || m->ne[1] != n ||
+            m->ne[2] != 1 || m->ne[3] != 1 || m->nb[0] != 2 || m->nb[1] != size_t(cap)*2) {
+        return false;
+    }
+    for (const ggml_tensor * t : { k, v }) {
+        if (t->ne[0] != 256 || t->ne[1] != cap || t->ne[2] != 2 || t->ne[3] != 1 ||
+                t->nb[0] != 2 || t->nb[1] != 1024 || t->nb[2] != 512) {
+            return false;
+        }
+    }
+    // Names constrain this experimental switch to the captured producer.
+    // They are not evidence of cache ownership or a replacement for masks.
+    if (strncmp(k->name, "cache_k_l3 ", 11) || strncmp(v->name, "cache_v_l3 ", 11) ||
+            strncmp(q->name, "Qcur-3 ", 7) || strcmp(m->name, "attn_inp_kq_mask")) {
+        return false;
+    }
+    for (size_t i = 4; i < sizeof(dst->op_params)/sizeof(dst->op_params[0]); ++i) {
+        if (dst->op_params[i] != 0) { return false; }
+    }
+    float op[3];
+    memcpy(op, dst->op_params, sizeof(op));
+    if (op[0] != 0.0625f || op[1] != 0.0f || op[2] != 0.0f ||
+            ggml_flash_attn_ext_get_prec(dst) != GGML_PREC_F32) {
+        return false;
+    }
+    constexpr int64_t parts = 4, heads = 8, slot = 2 + 256;
+    const int64_t off = nth * (256 + 2*256 + CACHE_LINE_SIZE_F32);
+    const size_t needed = size_t(off + heads*parts*slot) * sizeof(float);
+    if (p->wsize < needed) { return false; }
+
+    int64_t active[3] = {}, ext[3] = {};
+    for (int64_t r = 0; r < n; ++r) {
+        const char * mask = (const char *) m->data + r*m->nb[1];
+        for (int64_t j = 0; j < cap; ++j) {
+            uint16_t bits;
+            memcpy(&bits, mask + 2*j, sizeof(bits));
+            if (bits == 0 && active[r] == j) {
+                ++active[r];
+            } else if (bits != 0xfc00u) { // only negative infinity beyond the prefix
+                return false;
+            }
+        }
+        ext[r] = ((active[r] + 255)/256)*256;
+        if (ext[r] < 512 || ext[r] > cap || (r > 0 && active[r] != active[r-1] + 1)) {
+            return false;
+        }
+    }
+    if (ext[n-1] != cap) { return false; }
+#if defined(TENSELERATE_DENSE_TRACE)
+    if (p->ith == 0) {
+        fprintf(stderr, "dense %d %d %d %d %d %d %zu %zu\n",
+                (int)active[0], (int)active[1], (int)active[2],
+                (int)ext[0], (int)ext[1], (int)ext[2], needed, p->wsize);
+    }
+#endif
+#if defined(TENSELERATE_DENSE_SHAPE) && defined(TENSELERATE_DENSE_GROUPED) && defined(TENSELERATE_DENSE_TWO)
+#if defined(TENSELERATE_DENSE_GQA4) && TENSELERATE_DENSE_GQA4 && defined(TENSELERATE_DENSE_WIDE) && defined(__GNUC__) && defined(__x86_64__)
+    // One dense row has two groups of four heads. The validated K/V strides
+    // ensure h..h+3 share h/4. Each query retains its own four-part reduction.
+    // The compatibility workspace check above already covers four 256-wide vectors.
+    if (n <= 2 && nth == 1 && p->wsize >= 4*256*sizeof(float) &&
+            __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512dq") &&
+            __builtin_cpu_supports("avx512vl")) {
+        for (int row = 0; row < n; ++row) {
+            const int64_t lengths[4] = {active[row],active[row],active[row],active[row]};
+            const int64_t pads[4] = {ext[row],ext[row],ext[row],ext[row]};
+#if defined(TENSELERATE_DENSE_TRACE)
+            fprintf(stderr, "gqa4 %d %d\n", (int)active[row], (int)ext[row]);
+#endif
+            ts_owned_wide<4,true>(p, dst, lengths, pads, row);
+        }
+        return true;
+    }
+#endif
+    // Reuse the validated grouped AVX2 helper for exactly two queries
+    // and four workers. Keep all existing workspace and extent guards.
+    if (n == 2 && nth == 4) {
+#if defined(TENSELERATE_DENSE_TRACE)
+        if (p->ith == 0) { fprintf(stderr, "local_parts %d\n", (int)n); }
+#endif
+        ts_owned_queries<2>(p, dst, active, ext);
+        return true;
+    }
+#endif
+    // No writes or barriers before the entire group is validated. Use the
+    // four-part serial arithmetic order regardless of physical worker count.
+    float * buf = (float *) p->wdata + off;
+    for (int64_t r = 0; r < n; ++r) {
+        ggml_tensor qr = *q, kr = *k, vr = *v, mr = *m, out = *dst;
+        qr.data = (char *) q->data + r*q->nb[1];
+        mr.data = (char *) m->data + r*m->nb[1];
+        out.data = (char *) dst->data + r*dst->nb[2];
+        qr.ne[1] = mr.ne[1] = out.ne[2] = 1;
+        kr.ne[1] = vr.ne[1] = mr.ne[0] = ext[r];
+        out.src[0] = &qr;
+        out.src[1] = &kr;
+        out.src[2] = &vr;
+        out.src[3] = &mr;
+        const int64_t width = ext[r]/parts;
+        for (int64_t job = p->ith; job < heads*parts; job += nth) {
+            const int64_t part = job/heads, head = job%heads;
+            ggml_compute_forward_flash_attn_ext_f16_one_chunk<true>(
+                    p, &out, head, head + 1, part*width, (part + 1)*width,
+                    buf + part*slot, parts*slot);
+        }
+        ggml_barrier(p->threadpool);
+        ggml_flash_attn_ext_reduce_partials(p, &out, parts, width);
+        if (r + 1 < n) { ggml_barrier(p->threadpool); } // protect scratch until all readers finish
+    }
+    return true;
+}
+#endif // compatibility path
+#endif
+
 void ggml_compute_forward_flash_attn_ext(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -9581,6 +10187,23 @@ void ggml_compute_forward_flash_attn_ext(
         case GGML_PREC_F32:
             {
                 // uses F32 accumulators
+#if defined(TENSELERATE_DENSE_ROW_PARITY) && defined(__AVX2__) && defined(__F16C__) && defined(__FMA__) && !defined(__AVX512F__)
+#if defined(TENSELERATE_DENSE_GROUPED) && !defined(TENSELERATE_DENSE_SHAPE)
+                if (ts_dense_row_parity(params, dst)) { return; }
+#else
+#if defined(TENSELERATE_DENSE_GROUPED) && defined(TENSELERATE_DENSE_WIDE) && defined(__GNUC__) && defined(__x86_64__)
+                // Route only measured three-row shapes. The helper still validates
+                // types, extents, current masks, strides, producer and workspace.
+                const auto * policy_q = dst->src[0];
+                if (policy_q && policy_q->ne[1] == 3 && (params->nth == 1 || params->nth == 4) &&
+                    __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512dq") &&
+                    __builtin_cpu_supports("avx512vl") && ts_dense_row_parity(params, dst)) {
+                    return;
+                }
+#endif
+                if (ts_dense_row_compat(params, dst)) { return; }
+#endif
+#endif
                 ggml_compute_forward_flash_attn_ext_f16(params, dst);
             } break;
         default:

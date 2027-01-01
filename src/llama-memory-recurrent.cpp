@@ -151,6 +151,7 @@ void llama_memory_recurrent::clear(bool data) {
         cells[i].seq_id.clear();
         cells[i].src = -1;
         cells[i].tail = -1;
+        cells[i].rs_max = 0;
     }
 
     head = 0;
@@ -197,8 +198,12 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
         if (tail_id >= 0) {
             auto & cell = cells[tail_id];
 
-            // partial rollback via per-token snapshot index (bounded by n_rs_seq)
+            // A rollback must select a snapshot written by the last batch.
             if (0 < p0 && p0 <= cell.pos && p1 > cell.pos) {
+                // Moving a shared tail would also move all its other owners.
+                if (cell.seq_id.size() > 1) {
+                    return false;
+                }
                 // the filter kept no layer (e.g. an MTP draft context), so only the position moves back
                 if (is_empty()) {
                     cell.pos = p0 - 1;
@@ -207,8 +212,9 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                 const llama_pos rollback = cell.pos - (p0 - 1);
                 // pending rollback is single-use
                 const bool pending = rs_idx[seq_id] != 0;
-                if (!pending && rollback >= 1 && rollback <= (llama_pos) n_rs_seq) {
+                if (!pending && rollback >= 1 && rollback <= (llama_pos) cell.rs_max) {
                     set_rs_idx(seq_id, (uint32_t) rollback);
+                    cell.rs_max = 0;
                     cell.pos = p0 - 1;
                     return true;
                 }
@@ -217,6 +223,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
             // invalidate tails which will be cleared
             if (p0 <= cell.pos && cell.pos < p1) {
                 tail_id = -1;
+                set_rs_idx(seq_id, 0);
             }
         }
     } else {
@@ -271,7 +278,12 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
         p1 = std::numeric_limits<llama_pos>::max();
     }
 
-    if ((uint32_t) seq_id_dst < size && (uint32_t) seq_id_src < size) {
+    if (p1 <= p0) {
+        return;
+    }
+
+    if ((uint32_t) seq_id_dst < size && (uint32_t) seq_id_src < size &&
+            (uint32_t) seq_id_dst < rs_idx.size() && (uint32_t) seq_id_src < rs_idx.size()) {
         auto & tail_src = cells[seq_id_src];
         auto & tail_dst = cells[seq_id_dst];
         if (tail_dst.tail >= 0) {
@@ -292,6 +304,8 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
             cell_src.seq_id.insert(seq_id_dst);
             tail_dst.tail = tail_src.tail;
         }
+        // All owners of a tail must select the same physical state plane.
+        rs_idx[seq_id_dst] = tail_src.tail >= 0 ? rs_idx[seq_id_src] : 0;
     }
 }
 
@@ -301,6 +315,9 @@ void llama_memory_recurrent::seq_keep(llama_seq_id seq_id) {
     for (uint32_t i = 0; i < size; ++i) {
         if ((llama_seq_id) i != seq_id) {
             cells[i].tail = -1;
+            if (i < rs_idx.size()) {
+                rs_idx[i] = 0;
+            }
         }
 
         if (!cells[i].has_seq_id(seq_id)) {
@@ -647,6 +664,9 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
 
             std::swap(dst_cell.pos, src_cell.pos);
             std::swap(dst_cell.src, src_cell.src);
+            // Only the current state is gathered for an unbatched owner
+            // displaced by this swap. Snapshot planes do not follow it.
+            src_cell.rs_max = 0;
             std::swap(dst_cell.seq_id, src_cell.seq_id);
 
             // swap tails
@@ -675,6 +695,9 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
                 __func__, last_pos, cell.pos, ubatch.seq_id[i][0], n_seq_tokens);
         }
         cell.pos = last_pos;
+        // A short batch writes one plane per token, newest first. For a
+        // longer batch some recurrent kernels guarantee only the last state.
+        cell.rs_max = n_seq_tokens > 1 && n_seq_tokens - 1 <= n_rs_seq ? n_seq_tokens - 1 : 0;
         cell.seq_id.clear();
         for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
             const llama_seq_id seq_id = ubatch.seq_id[i][j];
@@ -1374,8 +1397,12 @@ int32_t llama_memory_recurrent_context::s_copy(int i) const {
         const llama_seq_id seq = *mem->cells[cell_idx].seq_id.begin();
         if (seq >= 0 && (size_t) seq < mem->rs_idx.size()) {
             idx = mem->rs_idx[seq];
-            // reset rollback idx
-            mem->rs_idx[seq] = 0;
+            // The selected plane is consumed once for the entire cell.
+            for (const llama_seq_id owner : mem->cells[cell_idx].seq_id) {
+                if (owner >= 0 && (size_t) owner < mem->rs_idx.size()) {
+                    mem->rs_idx[owner] = 0;
+                }
+            }
         }
     }
     return (int32_t)(idx * mem->size) + src0;

@@ -1,5 +1,9 @@
 #include "llama-kv-cache.h"
 
+#if defined(TENSELERATE_KV_VERIFY_PAGES) && TENSELERATE_KV_VERIFY_PAGES
+#include "llama-kv-stream-copy.h"
+#endif
+
 #include "llama-impl.h"
 #include "llama-io.h"
 #include "llama-model.h"
@@ -467,6 +471,11 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
 }
 
 void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+    // A finite empty interval must not enqueue a full cross-stream copy.
+    if (p1 >= 0 && p1 <= std::max<llama_pos>(0, p0)) {
+        return;
+    }
+
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -821,7 +830,7 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
             auto & head  = v_heads[sinfo.strm[s]];
 
             cells.set(sinfo.idxs[s], it->v_cells[s]);
-            head = it->v_heads_old[s];
+            head = it->v_heads_old[sinfo.strm[s]];
         }
     }
 
@@ -847,6 +856,11 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
 
         llama_synchronize(lctx);
 
+#if defined(TENSELERATE_KV_VERIFY_PAGES) && TENSELERATE_KV_VERIFY_PAGES
+        const auto copy_stream = llama_kv_stream_copy;
+#else
+        const auto copy_stream = ggml_backend_tensor_copy;
+#endif
         const size_t n_copy = sc_info.ssrc.size();
 
         for (size_t i = 0; i < n_copy; ++i) {
@@ -863,10 +877,10 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
             for (uint32_t il = 0; il < layers.size(); ++il) {
                 const auto & layer = layers[il];
 
-                ggml_backend_tensor_copy(layer.k_stream[ssrc], layer.k_stream[sdst]);
+                copy_stream(layer.k_stream[ssrc], layer.k_stream[sdst]);
 
                 if (layer.v_stream[ssrc]) {
-                    ggml_backend_tensor_copy(layer.v_stream[ssrc], layer.v_stream[sdst]);
+                    copy_stream(layer.v_stream[ssrc], layer.v_stream[sdst]);
                 }
             }
         }
